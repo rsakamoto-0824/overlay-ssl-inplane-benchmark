@@ -11,3 +11,6 @@ src-tauri/target/
 src-tauri/gen/
 *.egg-info/
 .DS_Store
+
+# スライド生成の作業出力
+docs/slides/_src/out/
