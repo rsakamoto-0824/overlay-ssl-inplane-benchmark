@@ -1,0 +1,12 @@
+# Python 3.14.5 以上。pyproject.toml と同じ版に固定しています。
+numpy==2.5.5
+pandas==3.1.2
+openpyxl==3.1.5
+pyodbc==5.5.0
+torch==2.15.0
+fastapi==0.168.0
+uvicorn==0.57.0
+python-multipart==0.0.34
+# テスト用
+pytest==9.2.0
+httpx==0.29.0

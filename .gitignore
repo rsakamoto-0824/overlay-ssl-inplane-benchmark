@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+results/
+data/
+*.xlsx
+!docs/**/*.xlsx
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+*.egg-info/
+.DS_Store
