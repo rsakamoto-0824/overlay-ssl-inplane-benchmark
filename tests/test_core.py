@@ -136,6 +136,26 @@ def test_run_experiment_small(dataset):
     })
     events = []
     result = run_experiment(dataset, settings, events.append)
-    assert {"baseline_poly3|mark", "shot6|unet|mark|scan"} == set(result.summary["condition"])
+    assert {"baseline_lucas_gpr|mark", "shot6|unet|mark|scan"} == set(result.summary["condition"])
     assert any(e["type"] == "epoch" for e in events)
     assert np.isfinite(result.summary["rmse_x_nm"]).all()
+
+
+def test_gpr_baseline_uses_scan_and_mark_effects():
+    """Scan 方向と Mark 番号の一定のずれだけを持つ Wafer なら、隠した点もそのずれで推定できる。"""
+    from ovl_ssl import gpr_baseline
+    rng = np.random.default_rng(0)
+    gx, gy = np.meshgrid(np.arange(-4, 5) * 26.0, np.arange(-3, 4) * 33.0)
+    shot_xy = np.column_stack([gx.ravel(), gy.ravel()])
+    shot_xy = shot_xy[np.hypot(*shot_xy.T) < 120]
+    mark_uv = np.array([[-12, -15], [12, -15], [12, 15], [-12, 15]], dtype=float)
+    mark_xy = shot_xy[:, None, :] + mark_uv[None, :, :]
+    n_s = len(shot_xy)
+    direction = np.where(np.argsort(np.argsort(shot_xy[:, 0])) % 2 == 0, 1.0, -1.0)[None, :]
+    effect = np.array([3.0, -2.0, 1.0, -2.0])[None, None, :, None] + 4.0 * direction[:, :, None, None]
+    values = effect + rng.normal(0, 0.1, size=(1, n_s, 4, 2))
+    hidden = np.zeros_like(values, dtype=bool)
+    hidden[0, ::3] = True
+    pred = gpr_baseline.predict_wafers(values, hidden, mark_xy, direction)
+    rmse = np.sqrt(np.mean((pred[hidden] - values[hidden]) ** 2))
+    assert rmse < 0.5

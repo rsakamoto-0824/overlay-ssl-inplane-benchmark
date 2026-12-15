@@ -17,6 +17,7 @@
 - [ ] Mark 数が Shot ごとに違う場合（Wafer 端などで 4 点未満）の扱いの確認。現状は欠けた Mark を NaN として扱う
 - [ ] 隠す割合を変えた比較（Shot 数を変えた面内推定の評価）
 - [ ] Zernike 分解による成分別の誤差評価
+- [ ] 従来法を LUCAS 加法 GPR に替えたので、比較計算をやり直してスライド（docs/slides）を更新する。`docs/slides/_src/build_deck.py` は旧従来法（XY 3次多項式）の結果用のまま
 
 ## 完了
 
@@ -24,4 +25,5 @@
 - [x] 入力パターン①②③、スキャン方向チャネル
 - [x] Point Transformer、U-Net、Shot／Mark を隠す自己教師あり学習
 - [x] 分割（Wafer／Lot／時系列）、学習状況の表示、結果の可視化と Excel 保存
-- [x] 自動テスト 23 件（API の一連の流れを含む）
+- [x] 自動テスト（API の一連の流れを含む）
+- [x] 従来法を LUCAS の加法カーネル GPR（Mark 番号・Scan 方向を考慮）に変更

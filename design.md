@@ -19,6 +19,7 @@ Tauri（src-tauri/）── 子プロセスで起動 ──> Python サーバー
 | `representation.py` | 入力パターン①②③の特徴量、隠し方（マスク） |
 | `models.py` | Point Transformer、U-Net |
 | `experiment.py` | 条件ごとの学習・評価・参考の従来法 |
+| `gpr_baseline.py` | 参考の従来法（LUCAS の加法カーネル GPR） |
 | `server.py` | 画面用の API、結果の保存 |
 | `demo_data.py` | 模擬データ |
 
@@ -68,7 +69,12 @@ Tauri（src-tauri/）── 子プロセスで起動 ──> Python サーバー
 ## 評価
 
 - テスト Wafer の隠した点だけで、X・Y 別に RMSE・MAE・R²（全点をまとめて計算）と Wafer ごとの RMSE を出す。
-- 参考の従来法：見えている点に XY 3 次多項式（10 項）＋Mark 番号ごとの Offset を最小二乗（ごく弱いリッジ）で当てはめる。
+- 参考の従来法：LUCAS（アライメント推定アプリ）の既定と同じ加法カーネルのガウス過程回帰を、見えている点に Wafer ごと・X と Y 別に当てはめる。
+  - 説明変数：Wafer 上の X・Y・半径（Wafer 半径 150 mm で割る）
+  - カーネル：k = Matérn 5/2（等方）＋ τ_scan²·[Scan 方向が同じ] ＋ τ_mark²·[Mark 番号が同じ]、平均は定数（一般化最小二乗で消去）
+  - 超パラメータ（長さスケール・σf・τ_scan・τ_mark・ノイズ）：対数周辺尤度の最大化（L-BFGS-B、探索範囲と初期値は LUCAS と同じ）
+  - LUCAS の Python 実装（`src/models/gpr.py` の additive）と推定値が一致することを確認済み（差 1e-9 nm 未満）
+  - 見えている点が 5 点未満の Wafer・軸は、見えている点の平均で埋める
 
 ## 分割
 
