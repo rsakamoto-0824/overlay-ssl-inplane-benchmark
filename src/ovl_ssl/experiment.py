@@ -2,7 +2,7 @@
 
 条件 = 入力パターン × モデル × 隠し方 × スキャン方向の有無。
 テストでは、すべての条件で同じ隠し方（同じ乱数）を使い、公平に比べる。
-参考として、見えている点に多項式（XY 3次＋Mark番号ごとのOffset）を当てはめる従来法も評価する。
+参考として、見えている点に LUCAS の加法カーネル GPR（Mark 番号・Scan 方向を考慮）を当てはめる従来法も評価する。
 """
 
 from __future__ import annotations
@@ -19,7 +19,8 @@ import numpy as np
 import pandas as pd
 import torch
 
-from .config import COORD_SCALE_MM, MASK_MODES, MODELS, REPRESENTATIONS, ExperimentSettings
+from . import gpr_baseline
+from .config import MASK_MODES, MODELS, REPRESENTATIONS, ExperimentSettings
 from .models import build_model, count_parameters
 from .preprocess import WaferDataset
 from .representation import Representation, make_hidden
@@ -27,9 +28,8 @@ from .split import split_wafers
 
 GRAD_CLIP_NORM = 1.0
 VAL_REPEATS = 2
-BASELINE_NAME = "baseline_poly3"
-BASELINE_POLY_ORDER = 3
-BASELINE_RIDGE = 1e-6
+BASELINE_NAME = "baseline_lucas_gpr"
+BASELINE_LABEL = "LUCAS 加法 GPR（Mark・Scan 方向）"
 TEST_SEED_OFFSET = 10_000
 VAL_SEED_OFFSET = 20_000
 
@@ -141,9 +141,9 @@ def run_experiment(dataset: WaferDataset, settings: ExperimentSettings, progress
     # 参考の従来法（学習不要）
     for mode in settings.mask_modes:
         preds = [baseline_predict(test_part, normalizer, h) for h in test_hidden[mode]]
-        _collect(f"{BASELINE_NAME}|{mode}", f"参考：XY{BASELINE_POLY_ORDER}次多項式＋Mark Offset / {MASK_MODES[mode]}",
+        _collect(f"{BASELINE_NAME}|{mode}", f"参考：{BASELINE_LABEL} / {MASK_MODES[mode]}",
                  test_part, preds, test_hidden[mode], summary_rows, wafer_rows, point_frames, result.maps,
-                 extra={"representation": "-", "model": BASELINE_NAME, "mask_mode": mode, "use_scan": False,
+                 extra={"representation": "-", "model": BASELINE_NAME, "mask_mode": mode, "use_scan": True,
                         "parameters": 0, "best_epoch": 0, "train_seconds": 0.0})
 
     for index, cond in enumerate(conditions):
@@ -253,26 +253,8 @@ def predict(model, rep: Representation, vals, visible, direction, normalizer: No
 
 
 def baseline_predict(part: WaferDataset, normalizer: Normalizer, hidden: torch.Tensor) -> np.ndarray:
-    """見えている点に XY 3次多項式＋Mark番号ごとの Offset を最小二乗で当てはめる。"""
-    xy = part.mark_xy / COORD_SCALE_MM                                     # [S,M,2]
-    x, y = xy[..., 0].reshape(-1), xy[..., 1].reshape(-1)
-    terms = [x ** i * y ** j for i in range(BASELINE_POLY_ORDER + 1)
-             for j in range(BASELINE_POLY_ORDER + 1 - i)]
-    n_s, n_m = part.mark_xy.shape[:2]
-    mark_id = np.tile(np.arange(n_m), n_s)
-    for m in range(1, n_m):
-        terms.append((mark_id == m).astype(float))
-    design = np.stack(terms, axis=1)                               # [S*M, P]
-    out = np.zeros_like(part.values)
-    hidden_np = hidden.numpy()
-    for w in range(part.values.shape[0]):
-        for axis in range(2):
-            v = part.values[w, :, :, axis].reshape(-1)
-            use = ~np.isnan(v) & ~hidden_np[w, :, :, axis].reshape(-1)
-            a = design[use]
-            coef = np.linalg.solve(a.T @ a + BASELINE_RIDGE * np.eye(a.shape[1]), a.T @ v[use])
-            out[w, :, :, axis] = (design @ coef).reshape(n_s, n_m)
-    return out
+    """見えている点に LUCAS の加法カーネル GPR を Wafer・軸ごとに当てはめる（gpr_baseline.py）。"""
+    return gpr_baseline.predict_wafers(part.values, hidden.numpy(), part.mark_xy, part.direction)
 
 
 def _collect(key, label, part: WaferDataset, preds, hiddens, summary_rows, wafer_rows, point_frames, maps,

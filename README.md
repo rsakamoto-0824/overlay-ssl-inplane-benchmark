@@ -27,13 +27,13 @@ Wafer の一部（Shot または Mark）を隠し、残りの計測値から隠�
 | 自己教師あり学習の課題 | Shot を隠す ／ Mark を隠す |
 | スキャン方向 | チャネルに入れない ／ 入れる（Direction 1 → +1、2 → −1） |
 
-参考として、学習しない従来法（見えている点に XY 3次多項式＋Mark 番号ごとの Offset を当てはめる）も同じ隠し方で評価します。
+参考として、学習しない従来法（LUCAS の加法カーネルによるガウス過程回帰。Mark 番号と Scan 方向を考慮し、見えている点に Wafer ごとに当てはめる）も同じ隠し方で評価します。
 
 ## 必要な環境
 
 - Python 3.14.5 以上（開発は 3.14.8 で確認）
 - 依存ライブラリ（[requirements.txt](requirements.txt) と [pyproject.toml](pyproject.toml) で同じ版に固定）
-  numpy 2.5.5、pandas 3.1.2、openpyxl 3.1.5、pyodbc 5.5.0、torch 2.15.0、fastapi 0.168.0、uvicorn 0.57.0、python-multipart 0.0.34
+  numpy 2.5.5、pandas 3.1.2、openpyxl 3.1.5、pyodbc 5.5.0、torch 2.15.0、scipy 1.18.1、fastapi 0.168.0、uvicorn 0.57.0、python-multipart 0.0.34
 - ODBC を使う場合：Windows の「ODBC Driver 18 for SQL Server」など
 - Tauri 版を自分でビルドする場合だけ：Rust、Node.js、Microsoft C++ Build Tools、WebView2 Runtime（Windows 11 には通常入っています）
 
