@@ -1,4 +1,4 @@
-"""比べる2つのモデル：Point Transformer と U-Net。
+"""U-Net と Point Transformer、モデルを作る入口。MAE・PointMAE は masked_autoencoders.py。
 
 どちらも入力 [B, N, F]（トークン特徴）→ 出力 [B, N, O] の形にそろえる。
 - Point Transformer: 位置の近い K 点との間でベクトル注意（Zhao et al., 2021 の Point Transformer 層）
@@ -11,6 +11,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .masked_autoencoders import MaskedAutoencoder, PointMAE
 from .representation import Geometry
 
 GROUP_NORM_GROUPS = 8
@@ -142,6 +143,12 @@ def build_model(name: str, in_features: int, out_features: int, geometry: Geomet
                                      blocks=t.pt_blocks, neighbors=t.pt_neighbors)
     if name == "unet":
         return UNetModel(in_features, out_features, geometry, dim=t.unet_base_channels, depth=t.unet_depth)
+    if name == "mae":
+        return MaskedAutoencoder(in_features, out_features, geometry, dim=t.mae_dim, depth=t.mae_depth,
+                                 heads=t.mae_heads, decoder_dim=t.mae_decoder_dim, decoder_depth=t.mae_decoder_depth)
+    if name == "pointmae":
+        return PointMAE(in_features, out_features, geometry, dim=t.pmae_dim, depth=t.pmae_depth, heads=t.pmae_heads,
+                        decoder_depth=t.pmae_decoder_depth, groups=t.pmae_groups, group_size=t.pmae_group_size)
     raise ValueError(f"不明なモデル: {name}")
 
 

@@ -1,0 +1,95 @@
+# Windows 版をビルドし、その場で動かして確かめる（データは模擬データだけを使う）。
+# - テスト、SQL Server（LocalDB）への ODBC 接続
+# - PyInstaller の計算サーバー → Tauri の窓とインストーラー → できた exe での一連の操作
+# 実行ファイルは Actions の Artifacts から 14 日間ダウンロードできる。
+name: Windows 版のビルドと確認
+
+on:
+  pull_request:
+    paths: ["src/**", "web/**", "src-tauri/**", "packaging/**", "tests/**", "requirements.txt", "pyproject.toml", "package.json", ".github/workflows/windows-app.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      PYTHONUTF8: "1"
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: ライブラリを入れる（PyTorch は CPU 版）
+        run: |
+          python -m pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r packaging/requirements-build.txt
+
+      - name: テスト
+        run: python -m pytest -q
+
+      - name: ODBC で SQL Server から読み込む
+        shell: pwsh
+        run: |
+          sqllocaldb start MSSQLLocalDB
+          $driver = (Get-OdbcDriver -Platform 64-bit | Where-Object Name -like "ODBC Driver * for SQL Server" | Select-Object -Last 1).Name
+          Write-Host "ドライバー: $driver"
+          $env:OVL_ODBC_CONN = "DRIVER={$driver};SERVER=(localdb)\MSSQLLocalDB;DATABASE=tempdb;Trusted_Connection=yes;"
+          python packaging/check_odbc.py
+
+      - name: 計算サーバーの実行ファイルを作る
+        run: python -m PyInstaller --noconfirm packaging/ovl-ssl-server.spec
+
+      - name: 計算サーバーだけで確認
+        run: python packaging/check_app.py --exe dist/ovl-ssl-server/ovl-ssl-server.exe
+
+      - name: Tauri のアプリとインストーラーを作る
+        run: |
+          npm install --no-audit --no-fund
+          npx tauri icon src-tauri/app-icon.png
+          npx tauri build --config src-tauri/tauri.bundle.conf.json
+
+      - name: インストールして確認（窓を開き、画面を撮る）
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList "/S" -Wait
+          $app = Get-ChildItem "$env:LOCALAPPDATA\OverlaySSLBenchmark" -Filter *.exe | Where-Object Name -notlike "uninstall*" | Select-Object -First 1
+          Write-Host "起動: $($app.FullName)"
+          $process = Start-Process $app.FullName -PassThru
+          python packaging/check_app.py --port 8765
+          if ($LASTEXITCODE -ne 0) { throw "アプリの確認に失敗" }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $image = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+          [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+          $image.Save("$PWD\windows-app.png")
+          $process.Refresh()
+          Write-Host "窓の題名: $($process.MainWindowTitle)"
+          $process.CloseMainWindow() | Out-Null
+          Start-Sleep -Seconds 5
+          if (Get-Process ovl-ssl-server -ErrorAction SilentlyContinue) { throw "窓を閉じても計算サーバーが残っています" }
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-app-screenshot
+          path: windows-app.png
+          retention-days: 14
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OverlaySSLBenchmark-Windows
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          retention-days: 14

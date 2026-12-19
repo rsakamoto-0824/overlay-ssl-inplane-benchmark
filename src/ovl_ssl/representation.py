@@ -32,6 +32,8 @@ class Geometry:
     positions: torch.Tensor     # [N, 2] 正規化座標
     grid_rc: torch.Tensor       # [N, 2] 格子の (行, 列)
     grid_shape: tuple[int, int]
+    measured: int = 0           # 特徴量の先頭から何列が計測に由来するか（値＋観測フラグ）。残りは位置・Mark番号・スキャン方向
+    flags: tuple[int, int] = (0, 0)     # そのうち観測フラグの列の範囲
 
 
 def _rank(values: np.ndarray, descending: bool = False) -> tuple[np.ndarray, int]:
@@ -90,7 +92,9 @@ class Representation:
             ], axis=1)
             pos = (shot_xy[:, None, :] + mark_uv[None, :, :]).reshape(-1, 2) / COORD_SCALE_MM
             shape = (n_rows * n_sub_r, n_cols * n_sub_c)
-        return Geometry(torch.tensor(pos, dtype=torch.float32), torch.tensor(rc, dtype=torch.long), shape)
+        values, flags = {"mark": (2, 2), "shot6": (6, 2), "shotch": (2 * self.n_marks, 2 * self.n_marks)}[self.name]
+        return Geometry(torch.tensor(pos, dtype=torch.float32), torch.tensor(rc, dtype=torch.long), shape,
+                        measured=values + flags, flags=(values, values + flags))
 
     # ---- 特徴量 ----
     def encode(self, values: torch.Tensor, visible: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
@@ -136,30 +140,73 @@ class Representation:
         return scaled / self._param_scale()
 
 
-# ---- 隠す位置（自己教師あり学習の課題） ----
-def make_hidden(valid: torch.Tensor, mode: str, ratio: float, generator: torch.Generator) -> torch.Tensor:
+# ---- 隠す位置（自己教師あり学習の課題・回帰の評価） ----
+@dataclass
+class SamplingPlan:
+    """全 Wafer 共通の計測計画。priority は計測する順番（0 が最初）、fixed は計測する Shot を直接指定した場合。"""
+
+    priority: torch.Tensor              # [S]
+    fixed: torch.Tensor | None = None   # [S] bool
+
+
+def make_sampling_plan(shot_xy: np.ndarray, shot_no: np.ndarray, plan_shots: list[int]) -> SamplingPlan:
+    """中心から始めて、すでに選んだ Shot から最も遠い Shot を順に選ぶ（均等な配置）。"""
+    n = len(shot_xy)
+    chosen = [int(np.argmin(np.hypot(*shot_xy.T)))]
+    nearest = np.linalg.norm(shot_xy - shot_xy[chosen[0]], axis=1)
+    while len(chosen) < n:
+        nearest[chosen] = -1.0
+        chosen.append(int(np.argmax(nearest)))
+        nearest = np.minimum(nearest, np.linalg.norm(shot_xy - shot_xy[chosen[-1]], axis=1))
+    priority = np.empty(n, dtype=np.int64)
+    priority[chosen] = np.arange(n)
+    fixed = None
+    if plan_shots:
+        unknown = sorted(set(plan_shots) - {int(v) for v in shot_no})
+        if unknown:
+            raise ValueError(f"計測計画の shotNo がデータにありません: {unknown}")
+        fixed = torch.tensor(np.isin(shot_no, plan_shots))
+        if bool(fixed.all()):
+            raise ValueError("計測計画に全 Shot が入っています。推定する Shot が残るように減らしてください。")
+    return SamplingPlan(torch.tensor(priority), fixed)
+
+
+def make_hidden(valid: torch.Tensor, mode: str, ratio: float, generator: torch.Generator,
+                plan: SamplingPlan | None = None) -> torch.Tensor:
     """valid [B,S,M,2] から隠す位置 [B,S,M,2] を作る。X・Y は同じ位置を隠す。
 
-    mode = "shot": 有効な点を持つ Shot のうち ratio を丸ごと隠す
+    mode = "shot": 有効な点を持つ Shot のうち ratio を丸ごと隠す（Wafer ごとに違う位置）
     mode = "mark": 有効な Mark のうち ratio を隠す
+    mode = "plan": 計測計画の順番が遅い Shot を ratio だけ隠す（全 Wafer 同じ位置）。計画を直接指定したときは ratio を使わない
     どの Wafer でも最低1つは隠し、最低1つは見えるようにする。
     """
     any_valid_mark = valid.any(dim=-1)                       # [B,S,M]
-    if mode == "shot":
+    if mode in ("shot", "plan"):
         unit_valid = any_valid_mark.any(dim=-1)              # [B,S]
     elif mode == "mark":
         unit_valid = any_valid_mark                          # [B,S,M]
     else:
         raise ValueError(f"不明な隠し方: {mode}")
     flat_valid = unit_valid.reshape(unit_valid.shape[0], -1)
-    scores = torch.rand(flat_valid.shape, generator=generator)
-    scores = torch.where(flat_valid, scores, torch.full_like(scores, 2.0))   # 無効は選ばない
     n_valid = flat_valid.sum(dim=1)
-    n_hide = torch.clamp((n_valid.float() * ratio).round().long(), min=1)
-    n_hide = torch.minimum(n_hide, torch.clamp(n_valid - 1, min=0))
+    if mode == "plan":
+        if plan is None:
+            raise ValueError("計測計画が渡されていません。")
+        # 小さいほど先に隠す：計画の後ろの Shot から隠す。直接指定した Shot は最後まで残す
+        scores = 1.0 - (plan.priority.float() + 1) / (len(plan.priority) + 1)
+        if plan.fixed is not None:
+            scores = torch.where(plan.fixed, scores * 0.01 + 1.0, scores)
+        scores = scores.expand(flat_valid.shape).clone()
+    else:
+        scores = torch.rand(flat_valid.shape, generator=generator)
+    scores = torch.where(flat_valid, scores, torch.full_like(scores, 2.0))   # 無効は選ばない
+    if mode == "plan" and plan.fixed is not None:
+        n_hide = (flat_valid & ~plan.fixed).sum(dim=1)
+    else:
+        n_hide = (n_valid.float() * ratio).round().long()
+    n_hide = torch.minimum(torch.clamp(n_hide, min=1), torch.clamp(n_valid - 1, min=0))
     rank = scores.argsort(dim=1).argsort(dim=1)
-    hidden_flat = rank < n_hide[:, None]
-    hidden = hidden_flat.reshape(unit_valid.shape)
-    if mode == "shot":
+    hidden = (rank < n_hide[:, None]).reshape(unit_valid.shape)
+    if mode != "mark":
         hidden = hidden[:, :, None].expand_as(any_valid_mark)
     return hidden[..., None].expand_as(valid) & valid

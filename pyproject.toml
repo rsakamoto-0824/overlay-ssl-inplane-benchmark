@@ -1,7 +1,7 @@
 [project]
 name = "overlay-ssl-inplane-benchmark"
-version = "0.1.0"
-description = "Overlay 面内推定：自己教師あり学習の Point Transformer と U-Net を比較評価するアプリ"
+version = "0.2.0"
+description = "重ね合わせの面内推定：加法ガウス過程回帰（基準）と、自己教師あり学習の U-Net・MAE・PointMAE を比べるアプリ"
 requires-python = ">=3.14.5"
 dependencies = [
   "numpy==2.5.5",

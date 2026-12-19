@@ -1,0 +1,15 @@
+﻿shared_ratio,condition,label,mask_mode,normalization,rmse_x_nm,rmse_y_nm,rmse_mean_nm,rmse_seed_sd_nm,improvement_pct,verdict,train_wafers,uses_training
+0.5,shotch|unet|shot|scan|pretrain|position_mean,U-Net（③・位置平均）,shot,position_mean,1.0819,1.0674,1.0747,,7.268,基準より良い,500,True
+0.5,shotch|mae|shot|scan|pretrain|position_mean,MAE（③・位置平均）,shot,position_mean,1.0011,0.9845,0.9928,,14.2122,基準より良い,500,True
+0.5,mark|pointmae|shot|scan|pretrain|position_mean,PointMAE（①・位置平均）,shot,position_mean,1.0386,1.0159,1.0273,,11.3785,基準より良い,500,True
+0.5,gpr_interaction_mean|shot,加法GPR＋交互作用（平均を差し引き）,shot,-,1.1382,1.1174,1.1278,,2.9011,基準より良い,500,True
+0.5,ens_nn|shot|scan|pretrain|position_mean,アンサンブル（学習手法）・位置平均,shot,position_mean,0.9787,0.9649,0.9718,,16.0856,基準より良い,500,True
+0.5,ens_weighted|shot|scan|pretrain|position_mean,アンサンブル（GPR＋学習）・位置平均,shot,position_mean,0.9639,0.9529,0.9584,,17.2157,基準より良い,500,True
+0.5,gpr_interaction|shot,加法GPR＋交互作用（Scan×Mark）,shot,-,1.1738,1.1539,1.1639,,0.0,基準,500,False
+0.5,gpr_interaction|shot,加法GPR＋交互作用（Scan×Mark）,shot,-,1.1738,1.1539,1.1639,,0.0,基準,2000,False
+0.5,gpr_interaction_mean|shot,加法GPR＋交互作用（平均を差し引き）,shot,-,1.138,1.1161,1.1271,,2.9569,基準より良い,2000,True
+0.5,shotch|unet|shot|scan|pretrain|position_mean,U-Net（③・位置平均）,shot,position_mean,1.0185,0.9987,1.0086,,12.8699,基準より良い,2000,True
+0.5,shotch|mae|shot|scan|pretrain|position_mean,MAE（③・位置平均）,shot,position_mean,0.9778,0.9669,0.9723,,15.9943,基準より良い,2000,True
+0.5,mark|pointmae|shot|scan|pretrain|position_mean,PointMAE（①・位置平均）,shot,position_mean,1.0242,1.0098,1.017,,12.2747,基準より良い,2000,True
+0.5,ens_nn|shot|scan|pretrain|position_mean,アンサンブル（学習手法）・位置平均,shot,position_mean,0.9552,0.9417,0.9485,,18.0658,基準より良い,2000,True
+0.5,ens_weighted|shot|scan|pretrain|position_mean,アンサンブル（GPR＋学習）・位置平均,shot,position_mean,0.9456,0.9368,0.9412,,18.6878,基準より良い,2000,True

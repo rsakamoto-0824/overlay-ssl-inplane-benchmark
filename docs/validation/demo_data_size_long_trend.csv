@@ -1,0 +1,7 @@
+﻿shared_ratio,condition,label,mask_mode,normalization,min_wafers,previous_wafers,max_wafers,rmse_min_wafers_nm,rmse_max_wafers_nm,per_doubling_pct,total_change_pct,total_p_value,total_verdict,last_change_pct,last_p_value,last_verdict
+0.5,shotch|unet|shot|scan|pretrain|position_mean,U-Net（③・位置平均）,shot,position_mean,500,500,2000,1.0747,1.0086,-3.1242,-6.041,0.0,改善,-6.041,0.0,改善
+0.5,shotch|mae|shot|scan|pretrain|position_mean,MAE（③・位置平均）,shot,position_mean,500,500,2000,0.9928,0.9723,-1.0366,-2.0773,0.0,改善,-2.0773,0.0,改善
+0.5,mark|pointmae|shot|scan|pretrain|position_mean,PointMAE（①・位置平均）,shot,position_mean,500,500,2000,1.0273,1.017,-0.4992,-1.0113,0.0142,改善,-1.0113,0.0142,改善
+0.5,gpr_interaction_mean|shot,加法GPR＋交互作用（平均を差し引き）,shot,-,500,500,2000,1.1278,1.1271,-0.0319,-0.0575,0.4797,差は明確でない,-0.0575,0.4797,差は明確でない
+0.5,ens_nn|shot|scan|pretrain|position_mean,アンサンブル（学習手法）・位置平均,shot,position_mean,500,500,2000,0.9718,0.9485,-1.2056,-2.3598,0.0,改善,-2.3598,0.0,改善
+0.5,ens_weighted|shot|scan|pretrain|position_mean,アンサンブル（GPR＋学習）・位置平均,shot,position_mean,500,500,2000,0.9584,0.9412,-0.9016,-1.7782,0.0,改善,-1.7782,0.0,改善
