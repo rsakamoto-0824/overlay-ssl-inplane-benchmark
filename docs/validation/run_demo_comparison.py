@@ -1,9 +1,11 @@
 """模擬データでの比較検証を、アプリと同じ手順（読込 → 前処理 → 学習 → 保存）でまとめて実行する。
 
-    .venv/bin/python docs/validation/run_demo_comparison.py --shared 0.5 0 0.9 --scratch-at 0.5
+    .venv/bin/python docs/validation/run_demo_comparison.py                 # 共通する傾向の割合を変えた比較
+    .venv/bin/python docs/validation/run_demo_comparison.py --name demo_data_size --shared 0.5 --wafers 400 \\
+        --curve 35 70 140 --pretrain-epochs 150 --epochs 110                 # 学習データの量と誤差
 
 結果はアプリの保存先（results/<日時>/）に入り、アプリの「保存した結果を開く」で表示できる。
-まとめの表は docs/validation/demo_comparison.csv に書き出す。
+まとめの表は docs/validation/<name>.csv などに書き出す。
 """
 
 from __future__ import annotations
@@ -32,10 +34,15 @@ def post(client: TestClient, path: str, body: dict) -> dict:
     return response.json()
 
 
-def run(client: TestClient, args, shared: float) -> tuple[pd.DataFrame, pd.DataFrame]:
+def run(client: TestClient, args, shared: float) -> dict[str, pd.DataFrame]:
     post(client, "/api/load/demo", {"scenario": "production", "wafers": args.wafers, "shared_ratio": shared, "seed": args.data_seed})
     post(client, "/api/preprocess", {})
-    post(client, "/api/train", {"regimes": ["pretrain"] + (["scratch"] if shared in args.scratch_at else []), "train": {"n_seeds": args.seeds}})
+    train = {"n_seeds": args.seeds, "curve_counts": args.curve}
+    if args.epochs:
+        train |= {"epochs": args.epochs, "patience": args.epochs}
+    if args.pretrain_epochs:
+        train["pretrain_epochs"] = args.pretrain_epochs
+    post(client, "/api/train", {"regimes": ["pretrain"] + (["scratch"] if shared in args.scratch_at else []), "train": train})
     printed: set[str] = set()
     while True:
         p = client.get("/api/progress").json()
@@ -51,10 +58,12 @@ def run(client: TestClient, args, shared: float) -> tuple[pd.DataFrame, pd.DataF
         raise RuntimeError(p["message"])
     r = client.get("/api/results").json()
     print(f"  保存先 {r['saved_to']}", flush=True)
-    summary, sweep = pd.DataFrame(r["summary"]), pd.DataFrame(r["sweep"])
-    summary.insert(0, "shared_ratio", shared)
-    sweep.insert(0, "shared_ratio", shared)
-    return summary, sweep
+    tables = {"": pd.DataFrame(r["summary"]), "_sweep": pd.DataFrame(r["sweep"]), "_weights": pd.DataFrame(r["ensemble_weights"]),
+              "_curve": pd.DataFrame(r["curve"]), "_trend": pd.DataFrame(r["curve_trend"])}
+    for table in tables.values():
+        table.insert(0, "shared_ratio", shared)
+    tables[""] = tables[""][KEEP]
+    return {k: v for k, v in tables.items() if len(v)}
 
 
 def main() -> None:
@@ -63,19 +72,21 @@ def main() -> None:
     parser.add_argument("--wafers", type=int, default=150)
     parser.add_argument("--data-seed", type=int, default=0)
     parser.add_argument("--seeds", type=int, default=1, help="学習の繰り返し")
-    parser.add_argument("--scratch-at", type=float, nargs="*", default=[0.5], help="事前学習なしとも比べる条件")
+    parser.add_argument("--scratch-at", type=float, nargs="*", default=[], help="事前学習なしとも比べる条件")
+    parser.add_argument("--curve", type=int, nargs="*", default=[], help="データ量の評価で試す学習 Wafer 数")
+    parser.add_argument("--pretrain-epochs", type=int, default=0, help="0 なら標準の設定")
+    parser.add_argument("--epochs", type=int, default=0, help="0 なら標準の設定")
+    parser.add_argument("--name", default="demo_comparison", help="まとめの表のファイル名")
     args = parser.parse_args()
     client = TestClient(server.app)
-    summaries, sweeps = [], []
+    collected: dict[str, list[pd.DataFrame]] = {}
     for shared in args.shared:
         print(f"共通する傾向の割合 {shared:.0%}", flush=True)
-        summary, sweep = run(client, args, shared)
-        print(summary[["label", "rmse_mean_nm", "improvement_pct", "verdict"]].to_string(index=False), flush=True)
-        summaries.append(summary[KEEP])
-        sweeps.append(sweep)
-        # 途中で止めても、終わった分は残す
-        pd.concat(summaries).round(4).to_csv(HERE / "demo_comparison.csv", index=False, encoding="utf-8-sig")
-        pd.concat(sweeps).round(4).to_csv(HERE / "demo_comparison_sweep.csv", index=False, encoding="utf-8-sig")
+        for suffix, table in run(client, args, shared).items():
+            collected.setdefault(suffix, []).append(table)
+            # 途中で止めても、終わった分は残す
+            pd.concat(collected[suffix]).round(4).to_csv(HERE / f"{args.name}{suffix}.csv", index=False, encoding="utf-8-sig")
+        print(collected[""][-1][["label", "rmse_mean_nm", "improvement_pct", "verdict"]].to_string(index=False), flush=True)
 
 
 if __name__ == "__main__":

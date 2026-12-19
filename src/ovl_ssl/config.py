@@ -53,6 +53,7 @@ MASK_MODES = {
     "mark": "Markをランダムに隠す",
 }
 REGIMES = {"pretrain": "自己教師あり事前学習＋回帰", "scratch": "事前学習なし（回帰だけ、合計のエポックは同じ）"}
+MIN_CURVE_WAFERS = 4                # データ量の評価で試せる最少の学習Wafer数
 SHOT_PARAM_NAMES = ["Tx", "Ty", "Mx", "My", "Rx", "Ry"]
 
 # ---- 基準（ベンチマーク）と参考のガウス過程回帰 ----
@@ -63,6 +64,12 @@ GPR_VARIANTS = {
     "gpr_interaction_mean": "加法GPR＋交互作用（平均を差し引き）",
 }
 # 「平均を差し引き」：学習 Wafer の平均の面内傾向を引いてから当てはめ、最後に足し戻す（ほかの Wafer の情報を少し使う GPR）
+ENSEMBLES = {
+    "ens_nn": "アンサンブル（学習手法）",
+    "ens_weighted": "アンサンブル（GPR＋学習）",
+}
+# ens_weighted の重みは検証 Wafer で決める。学習に使う Wafer から平均を引く GPR も候補に入れる
+ENSEMBLE_GPR_MEMBERS = ("gpr_interaction", "gpr_interaction_mean")
 GPR_KERNELS = {"matern52": "Matérn 5/2", "matern32": "Matérn 3/2", "rbf": "ガウス（RBF）"}
 
 # ---- 保存先 ----
@@ -120,7 +127,9 @@ class TrainSettings:
     # 2段目：回帰（計測した Shot から、計測していない Shot の値を推定）
     epochs: int = 300
     learning_rate: float = 3e-4     # 事前学習の重みを壊さないよう小さくする
-    patience: int = 80              # 検証RMSEが改善しないエポック数で打ち切り
+    # 回帰の最大エポックと同じ＝打ち切らない。学習率は最後に向けて下げるので、途中で打ち切ると
+    # 事前学習のあとの改善（学習率が下がってから出る）を取りこぼす
+    patience: int = 300
     finetune_fraction: float = 1.0  # 回帰の学習に使う学習Waferの割合
     vary_ratio: bool = True         # 学習のたびに隠す割合を変え、1回の学習で複数の計測点数に対応させる
     # 共通
@@ -134,6 +143,7 @@ class TrainSettings:
     eval_repeats: int = 3           # テストWaferごとの隠し方の数
     n_seeds: int = 1                # 乱数の種を変えた学習の繰り返し
     seed: int = 0
+    curve_counts: list[int] = field(default_factory=list)   # データ量の評価で試す学習Waferの枚数（空なら評価しない）
     # U-Net
     unet_depth: int = 2
     unet_base_channels: int = 64    # 1段目のチャネル数（段ごとに2倍）
@@ -163,6 +173,7 @@ class ExperimentSettings:
     mask_modes: list[str] = field(default_factory=lambda: ["shot"])
     scan_options: list[bool] = field(default_factory=lambda: [True])
     regimes: list[str] = field(default_factory=lambda: ["pretrain"])
+    ensembles: list[str] = field(default_factory=lambda: list(ENSEMBLES))     # 空ならアンサンブルを計算しない
     preprocess: PreprocessSettings = field(default_factory=PreprocessSettings)
     split: SplitSettings = field(default_factory=SplitSettings)
     gpr: GprSettings = field(default_factory=GprSettings)
@@ -181,6 +192,7 @@ class ExperimentSettings:
             mask_modes=list(raw.get("mask_modes", default.mask_modes)),
             scan_options=[bool(v) for v in raw.get("scan_options", default.scan_options)],
             regimes=list(raw.get("regimes", default.regimes)),
+            ensembles=list(raw.get("ensembles", default.ensembles)),
             preprocess=PreprocessSettings(**raw.get("preprocess", {})),
             split=SplitSettings(**raw.get("split", {})),
             gpr=GprSettings(**raw.get("gpr", {})),
@@ -197,6 +209,8 @@ class ExperimentSettings:
         _check_subset("隠し方", self.mask_modes, MASK_MODES)
         _check_subset("学習の進め方", self.regimes, REGIMES)
         _check_subset("ガウス過程回帰", self.gpr.variants, GPR_VARIANTS)
+        if self.ensembles:
+            _check_subset("アンサンブル", self.ensembles, ENSEMBLES)
         if GPR_BENCHMARK not in self.gpr.variants:
             raise ValueError("基準の「加法GPR＋交互作用」は外せません。")
         if not self.scan_options:
@@ -231,6 +245,8 @@ class ExperimentSettings:
                             *[("比較する隠す割合", r) for r in t.sweep_ratios]]:
             if not 0 < value < 1:
                 raise ValueError(f"{name}は0より大きく1未満にしてください。")
+        if any(n != int(n) or n < MIN_CURVE_WAFERS for n in t.curve_counts):
+            raise ValueError(f"データ量の評価で試す枚数は{MIN_CURVE_WAFERS}以上の整数にしてください。")
         if not 0 < t.finetune_fraction <= 1:
             raise ValueError("回帰の学習に使うWaferの割合は0より大きく1以下にしてください。")
         if t.learning_rate <= 0 or t.pretrain_learning_rate <= 0:

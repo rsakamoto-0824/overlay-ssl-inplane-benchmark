@@ -106,8 +106,11 @@ def stages_for(regime: str, mask_mode: str, ratios: list[float], t: TrainSetting
 
 def train_model(model, rep: Representation, train: Part, val: Part, val_hidden: list[torch.Tensor],
                 std_nm: np.ndarray, stages: list[Stage], plan: SamplingPlan, t: TrainSettings, seed: int,
-                on_epoch: Callable[[dict], None], stop_event: threading.Event) -> list[dict]:
-    """段を順に学習し、各段の終わりに検証 RMSE が最良の重みへ戻す。学習履歴を返す。"""
+                on_epoch: Callable[[dict], None], stop_event: threading.Event, epoch_size: int | None = None) -> list[dict]:
+    """段を順に学習し、各段の終わりに検証 RMSE が最良の重みへ戻す。学習履歴を返す。
+
+    epoch_size は1エポックで使う Wafer の枚数（省略時は学習 Wafer の枚数）。
+    """
     history: list[dict] = []
     for stage in stages:
         data = train
@@ -115,7 +118,8 @@ def train_model(model, rep: Representation, train: Part, val: Part, val_hidden: 
             gen = torch.Generator().manual_seed(seed + SUBSET_SEED_OFFSET)
             count = max(1, int(round(len(train) * t.finetune_fraction)))
             data = train.take(torch.randperm(len(train), generator=gen)[:count])
-        _run_stage(model, rep, data, val, val_hidden, std_nm, stage, plan, t, seed, history, on_epoch, stop_event)
+        _run_stage(model, rep, data, val, val_hidden, std_nm, stage, plan, t, seed, history, on_epoch, stop_event,
+                   epoch_size or len(train))
     return history
 
 
@@ -133,7 +137,7 @@ def _schedule(optimizer, epochs: int, warmup: int):
 
 
 def _run_stage(model, rep, data: Part, val: Part, val_hidden, std_nm, stage: Stage, plan, t: TrainSettings, seed: int,
-               history: list[dict], on_epoch, stop_event) -> None:
+               history: list[dict], on_epoch, stop_event, epoch_size: int) -> None:
     optimizer = torch.optim.AdamW(model.parameters(), lr=stage.learning_rate, weight_decay=t.weight_decay)
     scheduler = _schedule(optimizer, stage.epochs, t.warmup_epochs)
     gen = torch.Generator().manual_seed(seed + (PRETRAIN_SEED_OFFSET if stage.name == "pretrain" else 0))
@@ -146,7 +150,7 @@ def _run_stage(model, rep, data: Part, val: Part, val_hidden, std_nm, stage: Sta
             raise StopRequested()
         started = time.time()
         used_lr = optimizer.param_groups[0]["lr"]
-        train_loss, grad_norm = _train_epoch(model, rep, data, stage, plan, t, optimizer, gen)
+        train_loss, grad_norm = _train_epoch(model, rep, data, stage, plan, t, optimizer, gen, epoch_size)
         scheduler.step()
         val_loss, val_rmse = _validate(model, rep, val, val_hidden, std_nm)
         score = float(val_rmse.mean())
@@ -167,12 +171,18 @@ def _run_stage(model, rep, data: Part, val: Part, val_hidden, std_nm, stage: Sta
         model.load_state_dict(best_state)
 
 
-def _train_epoch(model, rep, data: Part, stage: Stage, plan, t: TrainSettings, optimizer, gen) -> tuple[float, float]:
+def _epoch_order(count: int, epoch_size: int, gen) -> torch.Tensor:
+    """1エポックで使う Wafer の順。Wafer を減らした学習でも更新回数が変わらないよう、epoch_size 枚ぶん繰り返す。"""
+    rounds = math.ceil(epoch_size / count)
+    return torch.cat([torch.randperm(count, generator=gen) for _ in range(rounds)])[:epoch_size]
+
+
+def _train_epoch(model, rep, data: Part, stage: Stage, plan, t: TrainSettings, optimizer, gen, epoch_size) -> tuple[float, float]:
     model.train()
-    order = torch.randperm(len(data), generator=gen)
+    order = _epoch_order(len(data), epoch_size, gen)
     total, grad_norm = 0.0, 0.0
     low, high = stage.ratio_range
-    for start in range(0, len(data), t.batch_size):
+    for start in range(0, len(order), t.batch_size):
         batch = mix_wafers(data.take(order[start:start + t.batch_size]), data, t.mix_strength, gen)
         ratio = low + (high - low) * float(torch.rand(1, generator=gen))
         hidden = make_hidden(batch.valid, stage.mask_mode, ratio, gen, plan)      # 毎回違う位置を隠す（計測計画は固定）
@@ -182,7 +192,7 @@ def _train_epoch(model, rep, data: Part, stage: Stage, plan, t: TrainSettings, o
         grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP_NORM))
         optimizer.step()
         total += loss.item() * len(batch)
-    return total / len(data), grad_norm
+    return total / len(order), grad_norm
 
 
 def _validate(model, rep, val: Part, val_hidden, std_nm) -> tuple[float, np.ndarray]:

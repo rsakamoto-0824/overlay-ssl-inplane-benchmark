@@ -17,13 +17,16 @@ const PARAM_GROUPS = [
     { key: "pretrain_learning_rate", label: "事前学習の学習率", step: 0.0001, min: 0 },
     { key: "epochs", label: "回帰の最大エポック", step: 10, min: 1 },
     { key: "learning_rate", label: "回帰の学習率", step: 0.0001, min: 0 },
-    { key: "patience", label: "早期終了", step: 5, min: 1, note: "検証 RMSE がこの回数改善しなければ終了" },
+    { key: "patience", label: "早期終了", step: 5, min: 1, note: "検証 RMSE がこの回数改善しなければ終了。回帰の最大エポック以上なら打ち切らない" },
     { key: "finetune_fraction", label: "回帰に使う Wafer の割合", step: 0.1, min: 0.05, max: 1 },
     { key: "vary_ratio", label: "隠す割合を毎回変える", type: "check", note: "1回の学習で、いろいろな計測点数に対応させる" },
     { key: "batch_size", label: "バッチサイズ", step: 1, min: 1 },
     { key: "weight_decay", label: "重み減衰", step: 0.0001, min: 0 },
     { key: "warmup_epochs", label: "ウォームアップ", step: 1, min: 0 },
     { key: "mix_strength", label: "水増しの強さ", step: 0.5, min: 0, note: "別の2枚の差を足して学習データを増やす。0 で使わない" },
+  ] },
+  { title: "データ量の評価", open: true, items: [
+    { key: "curve_counts", label: "学習 Wafer 数の一覧", type: "list", note: "例：35, 70, 140。空欄なら評価しない。1つ増やすごとに、選んだ手法の学習が1回ずつ増える" },
   ] },
   { title: "ガウス過程回帰", section: "gpr", items: [
     { key: "kernel", label: "面内傾向のカーネル", type: "select", options: "gpr_kernels" },
@@ -57,7 +60,7 @@ const PARAM_GROUPS = [
   ] },
 ];
 // 「短時間の設定」で標準から変える値
-const QUICK_PRESET = { pretrain_epochs: 30, epochs: 60, patience: 20, eval_repeats: 1, sweep_ratios: [0.5, 0.7],
+const QUICK_PRESET = { pretrain_epochs: 30, epochs: 60, patience: 60, eval_repeats: 1, sweep_ratios: [0.5, 0.7],
   unet_base_channels: 32, mae_dim: 96, mae_decoder_dim: 48, pmae_dim: 96 };
 
 const Params = (() => {

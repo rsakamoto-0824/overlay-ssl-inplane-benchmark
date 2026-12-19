@@ -27,7 +27,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import demo_data, experiment, io_loader, result_store
 from .config import (
-    GPR_BENCHMARK, GPR_KERNELS, GPR_VARIANTS, MASK_MODES, MODELS, REGIMES, REPRESENTATIONS, RESULTS_DIR, SERVER_HOST,
+    ENSEMBLES, GPR_BENCHMARK, GPR_KERNELS, GPR_VARIANTS, MASK_MODES, MODELS, REGIMES, REPRESENTATIONS, RESULTS_DIR, SERVER_HOST,
     SERVER_PORT, WEB_DIR, ExperimentSettings, PreprocessSettings, SplitSettings,
 )
 from .preprocess import WaferDataset, preprocess, summary_table
@@ -116,7 +116,7 @@ def _loaded(table: pd.DataFrame, source: str) -> JSONResponse:
 @app.get("/api/options")
 def options():
     return ok({"representations": REPRESENTATIONS, "models": MODELS, "mask_modes": MASK_MODES,
-               "regimes": REGIMES, "gpr_variants": GPR_VARIANTS, "gpr_kernels": GPR_KERNELS,
+               "regimes": REGIMES, "gpr_variants": GPR_VARIANTS, "gpr_kernels": GPR_KERNELS, "ensembles": ENSEMBLES,
                "gpr_benchmark": GPR_BENCHMARK, "scenarios": demo_data.SCENARIOS,
                "defaults": ExperimentSettings().to_dict(), "odbc": io_loader.list_odbc_sources()})
 
@@ -340,13 +340,23 @@ def _gpr_summary(r: experiment.ExperimentResult) -> pd.DataFrame:
     return table.reset_index()
 
 
+def _ensemble_summary(r: experiment.ExperimentResult) -> pd.DataFrame:
+    """アンサンブルの重み（乱数の種を変えて繰り返したときは平均）。"""
+    if r.ensemble_weights.empty:
+        return pd.DataFrame()
+    keys = ["condition", "label", "mask_mode", "hidden_ratio", "member"]
+    return r.ensemble_weights.groupby(keys, sort=False)["weight"].mean().reset_index()
+
+
 @app.get("/api/results")
 def results():
     r = require_result()
     runs = [{k: v for k, v in c.items() if k != "history"} for c in r.conditions]
     return ok({"summary": r.summary, "per_wafer": r.per_wafer, "by_radius": r.by_radius, "sweep": r.sweep,
                "gpr_summary": _gpr_summary(r), "runs": runs, "split": {k: len(v) for k, v in r.split.items()},
-               "test_wafers": r.split["test"], "source": STATE.result_source, "settings": r.settings, "saved_to": STATE.progress.get("saved_to")})
+               "ensemble_weights": _ensemble_summary(r), "curve": r.curve, "curve_trend": r.curve_trend,
+               "test_wafers": r.split["test"], "source": STATE.result_source, "settings": r.settings,
+               "saved_to": STATE.progress.get("saved_to")})
 
 
 @app.get("/api/compare_maps")
@@ -454,6 +464,9 @@ def save_results(result: experiment.ExperimentResult, ds: WaferDataset) -> Path:
         result.per_wafer.to_excel(writer, sheet_name="Wafer別RMSE", index=False)
         result.sweep.to_excel(writer, sheet_name="計測Shot数と誤差", index=False)
         result.by_radius.to_excel(writer, sheet_name="半径ごとの誤差", index=False)
+        result.ensemble_weights.to_excel(writer, sheet_name="アンサンブルの重み", index=False)
+        result.curve.to_excel(writer, sheet_name="データ量と誤差", index=False)
+        result.curve_trend.to_excel(writer, sheet_name="データ量の効果", index=False)
         result.gpr_fits.to_excel(writer, sheet_name="GPRの当てはめ", index=False)
         pd.DataFrame(run_rows).to_excel(writer, sheet_name="収束の判定", index=False)
         pd.DataFrame(history_rows).to_excel(writer, sheet_name="学習履歴", index=False)

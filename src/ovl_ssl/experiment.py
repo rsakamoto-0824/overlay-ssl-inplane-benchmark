@@ -1,4 +1,4 @@
-"""比較の実行：分割 → 正規化 → ガウス過程回帰（基準）→ 条件ごとの学習 → 隠した点での評価。
+"""比較の実行：分割 → 正規化 → ガウス過程回帰（基準）→ 条件ごとの学習 → アンサンブル → データ量を変えた学習。
 
 条件 = 入力パターン × モデル × 学習の進め方 × 隠し方 × スキャン方向の有無。
 テストでは、すべての手法で同じ Wafer・同じ隠し方（同じ乱数）を使う。
@@ -16,10 +16,10 @@ import numpy as np
 import pandas as pd
 import torch
 
-from . import evaluation, gpr_baseline
+from . import ensemble, evaluation, gpr_baseline, learning_curve
 from .config import (
-    GPR_BENCHMARK, GPR_VARIANTS, MASK_MODES, MODEL_SHORT_NAMES, REGIMES, REPRESENTATIONS, STANDARD_REPRESENTATION,
-    ExperimentSettings,
+    ENSEMBLE_GPR_MEMBERS, ENSEMBLES, GPR_BENCHMARK, GPR_VARIANTS, MASK_MODES, MODEL_SHORT_NAMES, REGIMES, REPRESENTATIONS,
+    STANDARD_REPRESENTATION, ExperimentSettings,
 )
 from .models import build_model, count_parameters
 from .preprocess import WaferDataset
@@ -30,7 +30,9 @@ from .training import Part, StopRequested, predict, stages_for, train_model
 VAL_REPEATS = 2
 TEST_SEED_OFFSET = 10_000
 VAL_SEED_OFFSET = 20_000
+ENSEMBLE_SEED_OFFSET = 40_000   # 重みを決める隠し方は、最良のエポックを選ぶ隠し方と別にする
 RATIO_SEED_STEP = 100       # 隠す割合ごとに違う乱数を使う
+GPR_MEAN = "gpr_interaction_mean"
 SHORT_REPRESENTATIONS = {"mark": "①", "shot6": "②", "shotch": "③"}
 
 __all__ = ["StopRequested", "run_experiment", "all_conditions", "Condition", "ExperimentResult"]
@@ -90,10 +92,14 @@ class ExperimentResult:
     sweep: pd.DataFrame = field(default_factory=pd.DataFrame)    # 計測点数（隠す割合）ごとの誤差
     gpr_fits: pd.DataFrame = field(default_factory=pd.DataFrame)
     points: pd.DataFrame = field(default_factory=pd.DataFrame)   # 主な割合で隠した点の真値と推定値
+    ensemble_weights: pd.DataFrame = field(default_factory=pd.DataFrame)
+    curve: pd.DataFrame = field(default_factory=pd.DataFrame)          # 学習 Wafer の枚数ごとの誤差
+    curve_trend: pd.DataFrame = field(default_factory=pd.DataFrame)    # 枚数を増やした効果のまとめ
     maps: dict = field(default_factory=dict)                     # Wafer Map 表示用（最初の隠し方・最初の種）
 
 
 ProgressFn = Callable[[dict], None]
+Predictions = dict[float, list[np.ndarray]]     # [割合][隠し方の番号] = 推定値 [W,S,M,2] nm
 
 
 def all_conditions(settings: ExperimentSettings) -> list[Condition]:
@@ -117,15 +123,19 @@ class _Collector:
     def __init__(self, result: ExperimentResult, part: WaferDataset, hidden: dict, main_ratio: float):
         self.result, self.part, self.hidden, self.main_ratio = result, part, hidden, main_ratio
         self.summary, self.per_wafer, self.by_radius, self.sweep, self.points = [], [], [], [], []
+        self.curve, self.curve_wafers = [], []
 
-    def add(self, key: str, label: str, mask_mode: str, predictions: list[dict[float, list[np.ndarray]]],
+    def _points(self, key: str, mask_mode: str, ratio: float, predictions: list[Predictions], seeds: list[int]) -> pd.DataFrame:
+        return pd.concat([
+            evaluation.point_frame(key, seed, r, self.part, pred, hidden.numpy())
+            for seed, by_ratio in zip(seeds, predictions)
+            for r, (pred, hidden) in enumerate(zip(by_ratio[ratio], self.hidden[mask_mode][ratio]))], ignore_index=True)
+
+    def add(self, key: str, label: str, mask_mode: str, predictions: list[Predictions],
             seeds: list[int], extra: dict) -> dict:
-        """predictions[種の番号][割合][隠し方の番号] = 推定値 [W,S,M,2] nm。"""
+        """predictions は乱数の種ごと。"""
         for ratio, hiddens in self.hidden[mask_mode].items():
-            points = pd.concat([
-                evaluation.point_frame(key, seed, r, self.part, pred, hidden.numpy())
-                for seed, by_ratio in zip(seeds, predictions)
-                for r, (pred, hidden) in enumerate(zip(by_ratio[ratio], hiddens))], ignore_index=True)
+            points = self._points(key, mask_mode, ratio, predictions, seeds)
             visible = np.mean([(self.part.valid & ~h.numpy()).any(axis=(2, 3)).sum(axis=1).mean() for h in hiddens])
             metrics = evaluation.error_metrics(points)
             self.sweep.append({"condition": key, "label": label, "mask_mode": mask_mode, "hidden_ratio": ratio,
@@ -145,6 +155,36 @@ class _Collector:
             self.summary.append(row)
         return row
 
+    def add_curve(self, key: str, label: str, mask_mode: str, train_wafers: int, predictions: list[Predictions],
+                  seeds: list[int]) -> None:
+        """学習 Wafer を減らしたときの誤差。主な割合だけで評価する。"""
+        points = self._points(key, mask_mode, self.main_ratio, predictions, seeds)
+        per_wafer = evaluation.wafer_rmse(key, points)
+        bench = [p for p in self.per_wafer if p["condition"].iat[0] == f"{GPR_BENCHMARK}|{mask_mode}"]
+        compared = evaluation.compare_with_benchmark(pd.concat([*bench, per_wafer]), key, f"{GPR_BENCHMARK}|{mask_mode}")
+        self.curve_wafers.append(per_wafer.assign(train_wafers=train_wafers))
+        self.curve.append(self._curve_row({**evaluation.error_metrics(points), **compared, "condition": key, "label": label,
+                                           "mask_mode": mask_mode}, train_wafers))
+
+    @staticmethod
+    def _curve_row(row: dict, train_wafers: int) -> dict:
+        names = ("condition", "label", "mask_mode", "rmse_x_nm", "rmse_y_nm", "rmse_mean_nm", "rmse_seed_sd_nm",
+                 "improvement_pct", "verdict")
+        uses_training = not row["condition"].startswith((f"{GPR_BENCHMARK}|", "gpr_additive|"))
+        return {**{k: row[k] for k in names}, "train_wafers": train_wafers, "uses_training": uses_training}
+
+    def finish_curve(self, total_wafers: int, counts: list[int]) -> None:
+        """主な比較（全部の学習 Wafer）の結果をつなぎ、枚数を増やした効果をまとめる。"""
+        studied = {row["condition"] for row in self.curve}
+        for row in self.summary:
+            if row["condition"] in studied:
+                self.curve.append(self._curve_row(row, total_wafers))
+            elif row["condition"].startswith(f"{GPR_BENCHMARK}|"):       # 学習データを使わないので、どの枚数でも同じ
+                self.curve += [self._curve_row(row, n) for n in [*counts, total_wafers]]
+        self.curve_wafers += [p.assign(train_wafers=total_wafers) for p in self.per_wafer if p["condition"].iat[0] in studied]
+        self.result.curve = pd.DataFrame(self.curve)
+        self.result.curve_trend = learning_curve.trends(self.result.curve, pd.concat(self.curve_wafers, ignore_index=True))
+
     def finish(self) -> None:
         r = self.result
         r.summary, r.sweep, r.by_radius = map(pd.DataFrame, (self.summary, self.sweep, self.by_radius))
@@ -152,125 +192,269 @@ class _Collector:
         r.points = pd.concat(self.points, ignore_index=True)
 
 
+@dataclass
+class _Run:
+    """1回の比較を通して変わらないもの。"""
+
+    dataset: WaferDataset
+    settings: ExperimentSettings
+    parts: dict[str, WaferDataset]
+    plan: SamplingPlan
+    main_ratio: float
+    hidden: dict                # [区分][隠し方][割合] = 評価用の隠し方。区分は test と val（アンサンブルの重み用）
+    select_hidden: dict         # [隠し方] = 最良のエポックを選ぶための検証の隠し方
+    result: ExperimentResult
+    collector: _Collector
+    progress: ProgressFn
+    stop_event: threading.Event
+
+    @property
+    def seeds(self) -> list[int]:
+        return [self.settings.train.seed + i for i in range(self.settings.train.n_seeds)]
+
+    @property
+    def weighs_gpr(self) -> bool:
+        return "ens_weighted" in self.settings.ensembles
+
+    def check_stop(self) -> None:
+        if self.stop_event.is_set():
+            raise StopRequested()
+
+
+@dataclass
+class _TrainData:
+    """学習に使う Wafer と、それに合わせた正規化。"""
+
+    part: WaferDataset
+    normalizer: Normalizer
+    tensors: dict[str, Part]
+
+    @classmethod
+    def build(cls, parts: dict[str, WaferDataset], train: WaferDataset) -> "_TrainData":
+        normalizer = Normalizer.fit(train.values)
+        return cls(train, normalizer, {"train": normalizer.to_part(train),
+                                       **{k: normalizer.to_part(parts[k]) for k in ("val", "test")}})
+
+
 def run_experiment(dataset: WaferDataset, settings: ExperimentSettings, progress: ProgressFn,
                    stop_event: threading.Event | None = None) -> ExperimentResult:
     settings.validate()
     t = settings.train
-    stop_event = stop_event or threading.Event()
     ratios, main_ratio = settings.all_ratios(), round(float(t.mask_ratio), 4)
     plan = make_sampling_plan(dataset.shot_xy, dataset.shot_no, t.plan_shots)
 
     split = split_wafers(dataset.wafers, settings.split)
     parts = {name: dataset.subset(idx) for name, idx in split.items()}
-    normalizer = Normalizer.fit(parts["train"].values)
-    tensors = {name: normalizer.to_part(part) for name, part in parts.items()}
-
+    data = _TrainData.build(parts, parts["train"])
     result = ExperimentResult(
         settings=settings.to_dict(),
         split={k: parts[k].wafers["Wafer"].tolist() for k in parts},
-        normalizer={"mean_nm": normalizer.mean.tolist(), "std_nm": normalizer.std.tolist()},
+        normalizer={"mean_nm": data.normalizer.mean.tolist(), "std_nm": data.normalizer.std.tolist()},
     )
-    test_hidden, val_hidden = {}, {}
+    hidden, select_hidden = {"test": {}, "val": {}}, {}
     for mode in settings.mask_modes:
         # 計測計画を shotNo で直接指定したときは、隠す割合を変えられない
         mode_ratios = [main_ratio] if mode == "plan" and plan.fixed is not None else ratios
-        test_hidden[mode] = {r: fixed_hidden(tensors["test"].valid, mode, r, t.eval_repeats,
-                                             t.seed + TEST_SEED_OFFSET + RATIO_SEED_STEP * i, plan)
-                             for i, r in enumerate(mode_ratios)}
-        val_hidden[mode] = fixed_hidden(tensors["val"].valid, mode, main_ratio, VAL_REPEATS, t.seed + VAL_SEED_OFFSET, plan)
+        for name, repeats, offset in (("test", t.eval_repeats, TEST_SEED_OFFSET), ("val", VAL_REPEATS, ENSEMBLE_SEED_OFFSET)):
+            hidden[name][mode] = {r: fixed_hidden(data.tensors[name].valid, mode, r, repeats,
+                                                  t.seed + offset + RATIO_SEED_STEP * i, plan)
+                                  for i, r in enumerate(mode_ratios)}
+        select_hidden[mode] = fixed_hidden(data.tensors["val"].valid, mode, main_ratio, VAL_REPEATS, t.seed + VAL_SEED_OFFSET, plan)
 
     conditions = all_conditions(settings)
-    # 基準を最初に計算する（ほかの手法を基準と比べるため）
-    variants = sorted(settings.gpr.variants, key=lambda v: v != GPR_BENCHMARK)
-    n_runs = len(settings.mask_modes) * len(variants) + len(conditions) * t.n_seeds
+    counts = learning_curve.sizes(t.curve_counts, len(parts["train"].wafers))
+    n_runs = len(settings.mask_modes) * len(settings.gpr.variants) + len(conditions) * t.n_seeds * (1 + len(counts))
     progress({"type": "start", "n_conditions": n_runs, "split": result.split, "normalizer": result.normalizer})
-    collector = _Collector(result, parts["test"], test_hidden, main_ratio)
+    run = _Run(dataset, settings, parts, plan, main_ratio, hidden, select_hidden, result,
+               _Collector(result, parts["test"], hidden["test"], main_ratio), progress, stop_event or threading.Event())
 
-    _run_gpr(parts, settings, variants, test_hidden, collector, result, progress, stop_event)
-    for cond in conditions:
-        _run_condition(cond, dataset, settings, ratios, tensors, test_hidden[cond.mask_mode], val_hidden[cond.mask_mode],
-                       normalizer, plan, collector, result, progress, stop_event)
-    collector.finish()
+    # 基準を最初に計算する（ほかの手法を基準と比べるため）
+    gpr_predictions = _run_gpr(run)
+    nn_predictions = {cond: _run_condition(run, cond, data) for cond in conditions}
+    _run_ensembles(run, gpr_predictions, nn_predictions)
+    if counts:
+        _run_curve(run, conditions, counts, gpr_predictions)
+    run.collector.finish()
     return result
 
 
-def _run_gpr(parts, settings: ExperimentSettings, variants, test_hidden, collector: _Collector, result: ExperimentResult,
-             progress: ProgressFn, stop_event: threading.Event) -> None:
-    test = parts["test"]
-    fits = []
+# ---------- ガウス過程回帰 ----------
+def _run_gpr(run: _Run) -> dict:
+    """テストの評価を済ませ、アンサンブル用の推定値 [(手法, 隠し方)][区分] を返す。"""
+    settings, fits, out = run.settings, [], {}
+    variants = sorted(settings.gpr.variants, key=lambda v: v != GPR_BENCHMARK)
     for mode, variant in itertools.product(settings.mask_modes, variants):
         key, label = f"{variant}|{mode}", GPR_VARIANTS[variant]
-        progress({"type": "condition_start", "key": key, "label": f"{label}｜{MASK_MODES[mode]}", "parameters": None,
-                  "kind": "gpr"})
+        run.progress({"type": "condition_start", "key": key, "label": f"{label}｜{MASK_MODES[mode]}", "parameters": None,
+                      "kind": "gpr"})
         started, done = time.time(), 0
-        total = len(test.wafers) * sum(len(h) for h in test_hidden[mode].values())
+        names = ["test"] + (["val"] if run.weighs_gpr and variant in ENSEMBLE_GPR_MEMBERS else [])
+        total = sum(len(run.parts[n].wafers) * len(h) for n in names for h in run.hidden[n][mode].values())
 
         def on_wafer():
             nonlocal done
             done += 1
-            if stop_event.is_set():
-                raise StopRequested()
-            progress({"type": "gpr_progress", "key": key, "done": done, "total": total})
+            run.check_stop()
+            run.progress({"type": "gpr_progress", "key": key, "done": done, "total": total})
 
-        offset = (gpr_baseline.training_mean(parts["train"].values, parts["train"].direction)
-                  if variant == "gpr_interaction_mean" else 0.0)
-        by_ratio, records = {}, []
-        for ratio, hiddens in test_hidden[mode].items():
-            by_ratio[ratio] = []
-            for repeat, hidden in enumerate(hiddens):
-                pred, fit = gpr_baseline.predict_wafers(test.values - offset, hidden.numpy(), test.mark_xy, test.direction,
-                                                        settings.gpr, variant != "gpr_additive", on_wafer)
-                by_ratio[ratio].append(pred + offset)
-                records += [{"condition": key, "hidden_ratio": ratio, "repeat": repeat, **f} for f in fit]
+        predictions, records = {}, []
+        for name in names:
+            predictions[name], fit = _predict_gpr(run, variant, name, run.hidden[name][mode], run.parts["train"], on_wafer)
+            records += [{"condition": key, **f} for f in fit] if name == "test" else []
         fits += records
+        out[variant, mode] = predictions
         seconds = round(time.time() - started, 1)
         judged = evaluation.gpr_convergence(records)
-        metrics = collector.add(key, label, mode, [by_ratio], [0], {
+        metrics = run.collector.add(key, label, mode, [predictions["test"]], [0], {
             "kind": "gpr", "model": variant, "representation": "-", "regime": "-", "use_scan": True, "parameters": None,
             "convergence": judged["status"], "train_seconds": seconds})
-        progress({"type": "condition_end", "key": key, "metrics": metrics, "convergence": judged, "seconds": seconds})
-    result.gpr_fits = pd.DataFrame(fits)
+        run.progress({"type": "condition_end", "key": key, "metrics": metrics, "convergence": judged, "seconds": seconds})
+    run.result.gpr_fits = pd.DataFrame(fits)
     if fits:
-        names = test.wafers["Wafer"].to_numpy()
-        result.gpr_fits.insert(3, "Wafer", names[result.gpr_fits.pop("wafer_index").to_numpy()])
+        wafers = run.parts["test"].wafers["Wafer"].to_numpy()
+        run.result.gpr_fits.insert(3, "Wafer", wafers[run.result.gpr_fits.pop("wafer_index").to_numpy()])
+    return out
 
 
-def _run_condition(cond: Condition, dataset: WaferDataset, settings: ExperimentSettings, ratios, tensors, test_hidden,
-                   val_hidden, normalizer: Normalizer, plan: SamplingPlan, collector: _Collector,
-                   result: ExperimentResult, progress: ProgressFn, stop_event: threading.Event) -> None:
-    t = settings.train
-    seeds = [t.seed + i for i in range(t.n_seeds)]
-    predictions, judgements, total_seconds, parameters = [], [], 0.0, 0
-    for seed in seeds:
-        if stop_event.is_set():
-            raise StopRequested()
-        rep = Representation(cond.representation, dataset.shot_xy, dataset.mark_uv, cond.use_scan)
-        torch.manual_seed(seed)
-        model = build_model(cond.model, rep.in_features, rep.out_features, rep.geometry, t)
-        parameters = count_parameters(model)
-        run_key = cond.key if len(seeds) == 1 else f"{cond.key}#{seed}"
-        run_label = f"{cond.label}｜{MASK_MODES[cond.mask_mode]}" + ("" if len(seeds) == 1 else f"｜乱数の種 {seed}")
-        stages = stages_for(cond.regime, cond.mask_mode, ratios, t)
-        progress({"type": "condition_start", "key": run_key, "label": run_label, "parameters": parameters, "kind": "nn",
+def _predict_gpr(run: _Run, variant: str, name: str, hidden_by_ratio: dict, train: WaferDataset,
+                 on_wafer=None) -> tuple[Predictions, list[dict]]:
+    part = run.parts[name]
+    offset = gpr_baseline.training_mean(train.values, train.direction) if variant == GPR_MEAN else 0.0
+    predictions, records = {}, []
+    for ratio, hiddens in hidden_by_ratio.items():
+        predictions[ratio] = []
+        for repeat, hidden in enumerate(hiddens):
+            pred, fit = gpr_baseline.predict_wafers(part.values - offset, hidden.numpy(), part.mark_xy, part.direction,
+                                                    run.settings.gpr, variant != "gpr_additive", on_wafer)
+            predictions[ratio].append(pred + offset)
+            records += [{"hidden_ratio": ratio, "repeat": repeat, **f} for f in fit]
+    return predictions, records
+
+
+# ---------- 学習する手法 ----------
+def _train_once(run: _Run, cond: Condition, seed: int, data: _TrainData, hidden: dict, tag: str = "",
+                note: str = "") -> tuple[dict[str, Predictions], dict]:
+    """1回学習し、hidden[区分][割合] の隠し方で推定する。学習の記録も返す。"""
+    run.check_stop()
+    t, dataset = run.settings.train, run.dataset
+    rep = Representation(cond.representation, dataset.shot_xy, dataset.mark_uv, cond.use_scan)
+    torch.manual_seed(seed)
+    model = build_model(cond.model, rep.in_features, rep.out_features, rep.geometry, t)
+    parameters = count_parameters(model)
+    key = cond.key + tag + ("" if t.n_seeds == 1 else f"#{seed}")
+    label = f"{cond.label}｜{MASK_MODES[cond.mask_mode]}{note}" + ("" if t.n_seeds == 1 else f"｜乱数の種 {seed}")
+    stages = stages_for(cond.regime, cond.mask_mode, run.settings.all_ratios(), t)
+    run.progress({"type": "condition_start", "key": key, "label": label, "parameters": parameters, "kind": "nn",
                   "max_epochs": sum(s.epochs for s in stages),
                   "pretrain_epochs": stages[0].epochs if cond.regime == "pretrain" else 0})
-        started = time.time()
-        history = train_model(model, rep, tensors["train"], tensors["val"], val_hidden, normalizer.std, stages, plan, t,
-                              seed, lambda rec: progress({"type": "epoch", "key": run_key, **rec}), stop_event)
-        seconds = round(time.time() - started, 1)
-        total_seconds += seconds
-        predictions.append({r: [normalizer.denorm(predict(model, rep, tensors["test"], h)) for h in hiddens]
-                            for r, hiddens in test_hidden.items()})
-        judged = evaluation.convergence(history, t.patience)
-        judgements.append(judged)
-        result.conditions.append({"key": run_key, "condition": cond.key, "label": run_label, "seed": seed,
-                                  "parameters": parameters, "train_seconds": seconds, "convergence": judged,
-                                  "representation_label": REPRESENTATIONS[cond.representation],
-                                  "regime_label": REGIMES[cond.regime], "history": history})
-        progress({"type": "condition_end", "key": run_key, "metrics": None, "convergence": judged, "seconds": seconds})
-    worst = min((j["status"] for j in judgements), key=["未収束", "ほぼ収束", "収束"].index)
-    collector.add(cond.key, cond.label, cond.mask_mode, predictions, seeds, {
+    started = time.time()
+    history = train_model(model, rep, data.tensors["train"], data.tensors["val"], run.select_hidden[cond.mask_mode],
+                          data.normalizer.std, stages, run.plan, t, seed,
+                          lambda rec: run.progress({"type": "epoch", "key": key, **rec}), run.stop_event,
+                          epoch_size=len(run.parts["train"].wafers))
+    seconds = round(time.time() - started, 1)
+    predictions = {name: {r: [data.normalizer.denorm(predict(model, rep, data.tensors[name], h)) for h in hiddens]
+                          for r, hiddens in by_ratio.items()} for name, by_ratio in hidden.items()}
+    judged = evaluation.convergence(history, t.patience)
+    record = {"key": key, "condition": cond.key, "label": label, "seed": seed, "train_wafers": len(data.part.wafers),
+              "parameters": parameters, "train_seconds": seconds, "convergence": judged,
+              "representation_label": REPRESENTATIONS[cond.representation], "regime_label": REGIMES[cond.regime], "history": history}
+    run.result.conditions.append(record)
+    run.progress({"type": "condition_end", "key": key, "metrics": None, "convergence": judged, "seconds": seconds})
+    return predictions, record
+
+
+def _run_condition(run: _Run, cond: Condition, data: _TrainData) -> list[dict[str, Predictions]]:
+    """主な比較の学習。乱数の種ごとの推定値 [種][区分] を返す。"""
+    hidden = {name: run.hidden[name][cond.mask_mode] for name in ("test", "val")}
+    runs = [_train_once(run, cond, seed, data, hidden) for seed in run.seeds]
+    records = [record for _, record in runs]
+    worst = min((r["convergence"]["status"] for r in records), key=["未収束", "ほぼ収束", "収束"].index)
+    run.collector.add(cond.key, cond.label, cond.mask_mode, [p["test"] for p, _ in runs], run.seeds, {
         "kind": "nn", "model": cond.model, "representation": cond.representation, "regime": cond.regime,
-        "use_scan": cond.use_scan, "parameters": parameters,
-        "convergence": worst,
-        "train_seconds": round(total_seconds, 1)})
+        "use_scan": cond.use_scan, "parameters": records[0]["parameters"], "convergence": worst,
+        "train_seconds": round(sum(r["train_seconds"] for r in records), 1)})
+    return [p for p, _ in runs]
+
+
+# ---------- アンサンブル ----------
+def _ensemble_groups(conditions: list[Condition]) -> list[list[Condition]]:
+    """隠し方・学習の進め方・スキャン方向の有無が同じ条件どうしを1組にする。"""
+    groups: dict[tuple, list[Condition]] = {}
+    for cond in conditions:
+        groups.setdefault((cond.mask_mode, cond.regime, cond.use_scan), []).append(cond)
+    return list(groups.values())
+
+
+def _ensembles_of(run: _Run, group: list[Condition], gpr: dict, nn: dict, hidden_val: dict):
+    """1組ぶんのアンサンブル（手法, キー, 名前, 種ごとのテストの推定値, 重みの表）を順に返す。
+
+    gpr[(手法, 隠し方)][区分]、nn[条件][種の番号][区分] は推定値。
+    """
+    first = group[0]
+    notes = (["事前学習なし"] if first.regime == "scratch" else []) + ([] if first.use_scan else ["Scan方向なし"])
+    truth = run.parts["val"].values
+    for kind in run.settings.ensembles:
+        gpr_members = [v for v in ENSEMBLE_GPR_MEMBERS if (v, first.mask_mode) in gpr] if kind == "ens_weighted" else []
+        if kind == "ens_nn" and len(group) < 2:         # 1手法だけの平均は元の手法と同じ
+            continue
+        labels = [GPR_VARIANTS[v] for v in gpr_members] + [c.label for c in group]
+        key = "|".join([kind, first.mask_mode, "scan" if first.use_scan else "noscan", first.regime])
+        label = ENSEMBLES[kind] + (f"・{'・'.join(notes)}" if notes else "")
+        by_seed, rows = [], []
+        for i, seed in enumerate(run.seeds):
+            members = [gpr[v, first.mask_mode] for v in gpr_members] + [nn[c][i] for c in group]
+            prediction = {}
+            for ratio in members[0]["test"]:
+                if kind == "ens_nn":
+                    weights = np.full(len(members), 1 / len(members))
+                else:
+                    mask = np.stack([h.numpy() for h in hidden_val[first.mask_mode][ratio]]) & ~np.isnan(truth)
+                    weights = ensemble.fit_weights([np.stack(m["val"][ratio]) for m in members],
+                                                   np.broadcast_to(truth, mask.shape), mask)
+                prediction[ratio] = [ensemble.combine(list(preds), weights) for preds in zip(*(m["test"][ratio] for m in members))]
+                rows += [{"condition": key, "label": label, "mask_mode": first.mask_mode, "seed": seed, "hidden_ratio": ratio,
+                          "member": name, "weight": float(w)} for name, w in zip(labels, weights)]
+            by_seed.append(prediction)
+        yield kind, key, label, by_seed, rows
+
+
+def _run_ensembles(run: _Run, gpr: dict, nn: dict) -> None:
+    table = []
+    for group in _ensemble_groups(list(nn)):
+        first = group[0]
+        for kind, key, label, by_seed, rows in _ensembles_of(run, group, gpr, nn, run.hidden["val"]):
+            table += rows
+            run.collector.add(key, label, first.mask_mode, by_seed, run.seeds, {
+                "kind": "ensemble", "model": kind, "representation": "-", "regime": first.regime, "use_scan": first.use_scan,
+                "parameters": None, "convergence": "—", "train_seconds": None})
+    run.result.ensemble_weights = pd.DataFrame(table)
+
+
+# ---------- データ量と誤差 ----------
+def _run_curve(run: _Run, conditions: list[Condition], counts: list[int], gpr: dict) -> None:
+    train = run.parts["train"]
+    only_main = {name: {mode: {run.main_ratio: h[run.main_ratio]} for mode, h in run.hidden[name].items()} for name in ("test", "val")}
+    for count in counts:
+        subsets = [_TrainData.build(run.parts, train.subset(learning_curve.pick_wafers(len(train.wafers), count, seed)))
+                   for seed in run.seeds]
+        nn = {}
+        for cond in conditions:
+            hidden = {name: only_main[name][cond.mask_mode] for name in only_main}
+            nn[cond] = [_train_once(run, cond, seed, data, hidden, f"|n{count}", f"｜学習 {count} 枚")[0]
+                        for seed, data in zip(run.seeds, subsets)]
+            run.collector.add_curve(cond.key, cond.label, cond.mask_mode, count, [p["test"] for p in nn[cond]], run.seeds)
+        gpr_small = dict(gpr)
+        for mode in run.settings.mask_modes:
+            if (GPR_MEAN, mode) not in gpr:
+                continue
+            # 平均を引く GPR も学習 Wafer を使うので、減らした Wafer で平均を作り直す（アンサンブルの候補は最初の種で代表する）
+            by_seed = [{name: _predict_gpr(run, GPR_MEAN, name, only_main[name][mode], data.part)[0]
+                        for name in (["test", "val"] if run.weighs_gpr else ["test"])} for data in subsets]
+            gpr_small[GPR_MEAN, mode] = by_seed[0]
+            run.collector.add_curve(f"{GPR_MEAN}|{mode}", GPR_VARIANTS[GPR_MEAN], mode, count, [p["test"] for p in by_seed], run.seeds)
+        small = {k: {name: {run.main_ratio: p[run.main_ratio]} for name, p in v.items()} for k, v in gpr_small.items()}
+        for group in _ensemble_groups(conditions):
+            for _, key, label, by_seed, _ in _ensembles_of(run, group, small, nn, run.hidden["val"]):
+                run.collector.add_curve(key, label, group[0].mask_mode, count, by_seed, run.seeds)
+    run.collector.finish_curve(len(train.wafers), counts)

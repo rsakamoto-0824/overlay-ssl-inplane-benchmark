@@ -114,7 +114,9 @@ def convergence(history: list[dict], patience: int) -> dict:
     score = np.array([(h["val_rmse_x_nm"] + h["val_rmse_y_nm"]) / 2 for h in rows])
     val_loss = np.array([h["val_loss"] for h in rows])
     best = int(np.argmin(score))
-    stopped_early = len(score) - 1 - best >= patience
+    best_epoch = rows[-1].get("best_epoch", rows[best]["stage_epoch"])      # 0 は「始める前の重みが最良」
+    last = rows[-1]["stage_epoch"]
+    stopped_early = last - best_epoch >= patience and last < rows[-1]["stage_epochs"]
     window = max(CONVERGENCE_WINDOW_MIN, int(round(len(score) * CONVERGENCE_WINDOW_RATIO)))
     notes = []
     if len(score) <= window:
@@ -136,9 +138,9 @@ def convergence(history: list[dict], patience: int) -> dict:
             notes.append(f"最後の {window} エポックでも {100 * gain:.1f}% 改善しています。最大エポックを増やしてください。")
     if val_loss[-1] > (1 + OVERFIT_VAL_INCREASE) * val_loss.min() and rows[-1]["train_loss"] < rows[best]["train_loss"]:
         notes.append("検証損失が最小値から上がっており、過学習の兆候があります（評価には最良エポックの重みを使います）。")
-    best_epoch = rows[-1].get("best_epoch", rows[best]["stage_epoch"])
     if best_epoch == 0:
-        notes.append("回帰の学習では改善しなかったため、事前学習の終わりの重みを使っています。")
+        notes.append("回帰の学習では改善しなかったため、事前学習の重みを使っています。"
+                     "早期終了したときは、早期終了のエポック数を増やすか、回帰の学習率を下げてください。")
     return {"status": status, "detail": " ".join(notes), "best_epoch": best_epoch}
 
 

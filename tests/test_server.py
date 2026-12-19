@@ -22,8 +22,9 @@ def test_api_flow(tmp_path, monkeypatch):
     assert client.post("/api/split", json={"unit": "wafer"}).status_code == 200
     spread = client.get("/api/wafer_map?wafer=__std__").json()["dx"]
     assert all(v is None or v >= 0 for v in spread) and any(v is not None for v in spread)
-    body = {"models": ["pointmae"], "gpr": {"variants": ["gpr_interaction"]},
-            "train": {"epochs": 2, "pretrain_epochs": 1, "pmae_dim": 24, "pmae_depth": 1, "eval_repeats": 1, "sweep_ratios": [0.5]}}
+    body = {"models": ["pointmae"], "ensembles": ["ens_weighted"], "gpr": {"variants": ["gpr_interaction"]},
+            "train": {"epochs": 2, "pretrain_epochs": 1, "pmae_dim": 24, "pmae_depth": 1, "eval_repeats": 1, "sweep_ratios": [0.5],
+                      "curve_counts": [4]}}
     assert client.post("/api/train", json=body).status_code == 200
     started = time.time()
     while client.get("/api/progress").json()["status"] == "running":
@@ -32,10 +33,12 @@ def test_api_flow(tmp_path, monkeypatch):
     progress = client.get("/api/progress").json()
     assert progress["status"] == "done", progress["message"]
     res = client.get("/api/results").json()
-    assert len(res["summary"]) == 2
+    assert len(res["summary"]) == 3
+    assert {w["hidden_ratio"] for w in res["ensemble_weights"]} == {0.5, 0.7}
+    assert {c["train_wafers"] for c in res["curve"]} == {4, res["split"]["train"]} and len(res["curve_trend"]) == 2
     cond = "mark|pointmae|shot|scan|pretrain"
     m = client.get(f"/api/compare_maps?mask_mode=shot&wafer={res['test_wafers'][0]}").json()
-    assert {k["key"] for k in m["methods"]} == {"gpr_interaction|shot", cond}
+    assert {k["key"] for k in m["methods"]} == {"gpr_interaction|shot", cond, "ens_weighted|shot|scan|pretrain"}
     assert len(m["x"]) == len(m["true"][0]) == len(m["methods"][0]["pred"][1]) == len(m["tiles"])
     rms = client.get("/api/rms_maps?mask_mode=shot").json()
     assert all(any(v is not None for v in k["rms"][0]) for k in rms["methods"])

@@ -73,6 +73,7 @@ function methodStyle(row) {
     if (row.model === S.options.gpr_benchmark) return { color: Charts.css("--reference"), width: 3 };
     return { color: Charts.css("--reference-2"), width: 2, dash: row.model === "gpr_additive" ? [3, 3] : [8, 4] };
   }
+  if (row.kind === "ensemble") return { color: Charts.css("--ensemble"), width: 3, dash: row.model === "ens_nn" ? [2, 3] : [] };
   return { color: Charts.series(Object.keys(S.options.models).indexOf(row.model)), width: 2, dash: row.regime === "scratch" ? [5, 4] : [] };
 }
 
@@ -190,7 +191,7 @@ const checked = (name) => [...document.querySelectorAll(`input[name="${name}"]:c
 const scanOptions = () => [["scan-on", true], ["scan-off", false]].filter(([id]) => $(id).checked).map(([, v]) => v);
 function updateCondCount() {
   const n = checked("rep").length * checked("model").length * checked("mask").length * checked("regime").length * scanOptions().length;
-  $("cond-count").textContent = `学習する組み合わせ：${n} 通り。すべて順番に学習します。`;
+  $("cond-count").textContent = `学習する組み合わせ：${n} 通り。すべて順番に学習します（「学習の繰り返し」と「データ量の評価」で回数が増えます）。`;
   Params.showModels(checked("model"));
 }
 $("scan-off").onchange = updateCondCount;
@@ -201,7 +202,7 @@ onClick("preset-standard", async () => { Params.fill(S.options.defaults); toast(
 onClick("btn-train", async () => {
   const params = Params.read();
   await postJson("/api/train", {
-    representations: checked("rep"), models: checked("model"), mask_modes: checked("mask"), regimes: checked("regime"),
+    representations: checked("rep"), models: checked("model"), mask_modes: checked("mask"), regimes: checked("regime"), ensembles: checked("ensemble"),
     scan_options: scanOptions(), split: splitBody(), train: params.train, gpr: { ...params.gpr, variants: checked("gpr") },
   });
   Object.assign(S, { selectedKey: null, userSelected: false, histories: {}, results: null, maps: null });
@@ -318,7 +319,8 @@ function drawTrainCharts() {
     Charts.line($("chart-lr"), { ...common, series: [{ name: "学習率", color: blue, points: pts("lr") }] });
     Charts.line($("chart-grad"), { ...common, logY: true, series: [{ name: "勾配の大きさ", color: blue, points: pts("grad_norm") }] });
   }
-  const all = ((p && p.order) || []).filter((k) => p.conditions[k].history.length);
+  // データ量の評価の学習（キーの6番目が枚数）は、線が増えすぎるので全体のグラフには描かない
+  const all = ((p && p.order) || []).filter((k) => p.conditions[k].history.length && k.split("#")[0].split("|").length <= 5);
   Charts.line($("chart-all"), { xLabel: "エポック（事前学習から通算）", yLabel: "nm", logY: true, endLabels: true, series: all.map((k) => {
     const [, model, , , regime] = k.split("#")[0].split("|");
     return { name: p.conditions[k].label, ...methodStyle({ kind: "nn", model, regime }), points: p.conditions[k].history.map((r) => [r.epoch, meanRmse(r)]) };
@@ -363,8 +365,10 @@ function renderSummary() {
     { label: "種によるぶれ（標準偏差）", render: (x) => num(x.rmse_seed_sd_nm) },
     { key: "mae_x_nm", label: "MAE X" }, { key: "mae_y_nm", label: "MAE Y" }, { key: "r2_x", label: "R² X" }, { key: "r2_y", label: "R² Y" },
     { label: "収束", left: true, render: (x) => Charts.esc(x.convergence), cls: (x) => (convergenceClass(x.convergence)) },
-    { label: "重みの数", render: (x) => num(x.parameters) }, { label: "時間（秒）", render: (x) => num(Math.round(x.train_seconds)) },
+    { label: "重みの数", render: (x) => num(x.parameters) }, { label: "時間（秒）", render: (x) => (x.train_seconds == null ? "—" : num(Math.round(x.train_seconds))) },
   ]);
+  renderCurveTable();
+  renderEnsembleTable();
   const gpr = S.results.gpr_summary.filter((g) => g.condition.endsWith(`|${$("result-mask").value}`));
   renderTable($("gpr-table"), gpr, [
     { label: "手法", left: true, render: (g) => Charts.esc(S.options.gpr_variants[g.condition.split("|")[0]]) },
@@ -374,6 +378,46 @@ function renderSummary() {
     { key: "noise_nm", label: "ノイズ（nm）" },
     { label: "最適化の収束", render: (g) => `${(100 * g.converged).toFixed(0)}%` }, { label: "探索範囲の端", render: (g) => `${(100 * g.at_bound).toFixed(0)}%` },
   ]);
+}
+
+const VERDICT_CLASS = { "改善": "good", "悪化": "bad" };
+const byMask = (list) => list.filter((x) => x.mask_mode === $("result-mask").value);
+function renderCurveTable() {
+  const rows = byMask(S.results.curve_trend);
+  $("curve-empty").hidden = rows.length > 0;
+  $("curve-body").hidden = rows.length === 0;
+  if (!rows.length) return;
+  const first = rows[0];
+  renderTable($("curve-table"), rows, [
+    { label: "手法", left: true, render: (x) => Charts.esc(x.label) },
+    { key: "rmse_min_wafers_nm", label: `${first.min_wafers} 枚（nm）` }, { key: "rmse_max_wafers_nm", label: `${first.max_wafers} 枚（nm）` },
+    { label: "誤差の増減", render: (x) => percent(x.total_change_pct) },
+    { label: "判定", left: true, render: (x) => Charts.esc(x.total_verdict), cls: (x) => VERDICT_CLASS[x.total_verdict] || "" },
+    { label: "2倍にするごと", render: (x) => percent(x.per_doubling_pct) },
+    { label: `${first.previous_wafers}→${first.max_wafers} 枚`, render: (x) => percent(x.last_change_pct) },
+    { label: "判定", left: true, render: (x) => Charts.esc(x.last_verdict), cls: (x) => VERDICT_CLASS[x.last_verdict] || "" },
+  ]);
+}
+function renderEnsembleTable() {
+  const rows = byMask(S.results.ensemble_weights).filter((x) => x.condition.startsWith("ens_weighted|"));
+  $("ensemble-card").hidden = !rows.length;
+  if (!rows.length) return;
+  const ratios = [...new Set(rows.map((x) => x.hidden_ratio))].sort((a, b) => a - b);
+  const lines = [...new Set(rows.map((x) => `${x.label}\t${x.member}`))].map((k) => k.split("\t"));
+  const weight = ([label, member], ratio) => rows.find((x) => x.label === label && x.member === member && x.hidden_ratio === ratio)?.weight;
+  renderTable($("ensemble-table"), lines, [
+    { label: "アンサンブル", left: true, render: (l) => Charts.esc(l[0]) }, { label: "足し合わせる手法", left: true, render: (l) => Charts.esc(l[1]) },
+    ...ratios.map((r) => ({ label: `計測しない割合 ${num(r, 2)}`, render: (l) => weight(l, r).toFixed(2) })),
+  ]);
+}
+
+function drawCurve() {
+  const points = byMask(S.results.curve);
+  if (!points.length) return;
+  const rows = maskRows().filter((x) => points.some((p) => p.condition === x.condition));
+  Charts.line($("chart-curve"), { markers: true, endLabels: true, xLabel: "学習に使った Wafer の数", yLabel: "RMSE (nm)",
+    series: rows.map((x) => ({ name: x.label, ...methodStyle(x), points: points.filter((p) => p.condition === x.condition)
+      .map((p) => [p.train_wafers, p.rmse_mean_nm]).sort((a, b) => a[0] - b[0]) })) });
 }
 
 function redrawResults() {
@@ -389,9 +433,10 @@ function redrawResults() {
   Charts.line($("chart-sweep"), { series: sweep, markers: true, endLabels: true, zeroBase: true, xLabel: "計測した Shot の数", yLabel: "RMSE (nm)" });
   const zones = [...new Set(S.results.by_radius.map((z) => z.zone))];
   Charts.line($("chart-radius"), { series: rows.map((x, i) => ({ name: x.label, ...styles[i], points: byKey(S.results.by_radius, x.condition).map((z) => [zones.indexOf(z.zone), z.rmse_mean_nm]) })),
-    categories: zones, markers: true, endLabels: true, zeroBase: true, yLabel: "RMSE (nm)" });
+    categories: zones.map((z) => z.replace(" mm", "")), markers: true, endLabels: true, zeroBase: true, xLabel: "Wafer 中心からの距離 (mm)", yLabel: "RMSE (nm)" });
   Charts.box($("chart-box"), { categories: labels, colors, xLabel: "Wafer ごとの RMSE (nm)",
     values: rows.map((x) => byKey(S.results.per_wafer, x.condition).map((p) => (p.rmse_x_nm + p.rmse_y_nm) / 2)) });
+  drawCurve();
   paintMaps();
 }
 
@@ -468,6 +513,7 @@ document.querySelectorAll("#steps button").forEach((b) => (b.onclick = () => sho
     setupOdbc(o.odbc);
     checkboxes("opt-gpr", o.gpr_variants, d.gpr.variants, "gpr", [o.gpr_benchmark]);
     checkboxes("opt-model", o.models, d.models, "model");
+    checkboxes("opt-ensemble", o.ensembles, d.ensembles, "ensemble");
     checkboxes("opt-regime", o.regimes, d.regimes, "regime");
     checkboxes("opt-mask", o.mask_modes, d.mask_modes, "mask");
     checkboxes("opt-rep", o.representations, d.representations, "rep");

@@ -17,7 +17,7 @@ from .preprocess import WaferDataset
 
 FILE_NAME = "app_result.npz"
 FORMAT_VERSION = 1
-RESULT_FRAMES = ("summary", "per_wafer", "by_radius", "sweep", "gpr_fits", "points")
+RESULT_FRAMES = ("summary", "per_wafer", "by_radius", "sweep", "gpr_fits", "points", "ensemble_weights", "curve", "curve_trend")
 DATASET_FRAMES = ("wafers", "outliers")
 DATASET_ARRAYS = ("shot_xy", "mark_uv", "shot_no", "direction", "values")
 
@@ -74,5 +74,6 @@ def load(path: Path) -> tuple[ExperimentResult, WaferDataset, dict]:
         maps = {key: {"pred": data[f"map_{i}_pred"], "hidden": data[f"map_{i}_hidden"]}
                 for i, key in enumerate(meta["map_keys"])}
     result = ExperimentResult(**{k: meta[k] for k in ("settings", "split", "normalizer", "conditions")},
-                              **{name: frames[name] for name in RESULT_FRAMES}, maps=maps)
+                              # アンサンブル・データ量の評価がない頃に保存した結果も開けるようにする
+                              **{name: frames[name] for name in RESULT_FRAMES if name in frames}, maps=maps)
     return result, dataset, meta["info"]

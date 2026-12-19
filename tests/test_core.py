@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 import torch
 
-from ovl_ssl import demo_data, evaluation, io_loader
+from ovl_ssl import demo_data, ensemble, evaluation, io_loader, learning_curve
 from ovl_ssl.config import ExperimentSettings, GprSettings, PreprocessSettings, SplitSettings, TrainSettings
 from ovl_ssl.experiment import run_experiment
 from ovl_ssl.models import build_model
@@ -14,7 +14,7 @@ from ovl_ssl.representation import Representation, make_hidden, make_sampling_pl
 from ovl_ssl.shot_layout import mark_tiles
 from ovl_ssl.shot_linear import fit_shot_params, params_to_marks
 from ovl_ssl.split import split_wafers
-from ovl_ssl.training import Part, mix_wafers
+from ovl_ssl.training import Part, _epoch_order, mix_wafers
 
 SMALL_MODELS = TrainSettings(hidden_dim=16, pt_blocks=1, unet_base_channels=8, mae_dim=24, mae_depth=1, mae_decoder_dim=24,
                              mae_decoder_depth=1, pmae_dim=24, pmae_depth=1, pmae_decoder_depth=1, pmae_groups=24)
@@ -143,7 +143,7 @@ def test_run_experiment_small(dataset):
     events = []
     result = run_experiment(dataset, settings, events.append)
     s = result.summary
-    assert len(s) == 2 * (3 + 2 * 2)                                  # 隠し方2 ×（GPR 3 ＋ モデル2×進め方2）
+    assert len(s) == 2 * (3 + 2 * 2 + 2 * 2)                          # 隠し方2 ×（GPR 3 ＋ モデル2×進め方2 ＋ アンサンブル2×進め方2）
     assert np.isfinite(s[["rmse_x_nm", "rmse_y_nm"]]).all().all()
     assert set(s.loc[s["condition"].str.startswith("gpr_interaction|"), "verdict"]) == {"基準"}
     assert s.loc[s["kind"] == "nn", "rmse_seed_sd_nm"].notna().all()
@@ -155,6 +155,49 @@ def test_run_experiment_small(dataset):
     for mode in ("mark", "plan"):
         assert counts[[c for c in counts.index if f"|{mode}" in c]].nunique() == 1
     assert len([e for e in events if e["type"] == "condition_end"]) == events[0]["n_conditions"]
+
+
+def test_ensemble_weights_are_fitted_on_masked_points():
+    rng = np.random.default_rng(0)
+    truth = rng.normal(size=(3, 40, 2))
+    good, noisy, wrong = truth + rng.normal(0, 0.1, truth.shape), truth + rng.normal(0, 0.2, truth.shape), -truth
+    mask = np.ones_like(truth, dtype=bool)
+    mask[0] = False
+    truth_with_gap = np.where(mask, truth, np.nan)                    # 評価しない点の値は使わない
+    weights = ensemble.fit_weights([good, noisy, wrong], truth_with_gap, mask)
+    assert weights.sum() == pytest.approx(1) and (weights >= 0).all()
+    assert weights[0] == pytest.approx(0.8, abs=0.1) and weights[2] < 0.01     # 誤差の分散の逆数に近い
+    combined = ensemble.combine([good, noisy, wrong], weights)
+    assert evaluation.rmse(combined[mask] - truth[mask]) < evaluation.rmse(good[mask] - truth[mask])
+    assert np.allclose(ensemble.fit_weights([good, noisy], truth, np.zeros_like(mask)), 0.5)
+
+
+def test_learning_curve_subsets_are_nested_and_steps_are_equal():
+    small, large = learning_curve.pick_wafers(50, 10, 3), learning_curve.pick_wafers(50, 25, 3)
+    assert len(small) == 10 and set(small) <= set(large)
+    assert learning_curve.sizes([40, 10, 10, 50, 99], 50) == [10, 40]
+    order = _epoch_order(7, 20, torch.Generator().manual_seed(0))
+    assert len(order) == 20 and set(order[:7].tolist()) == set(range(7))
+
+
+def test_learning_curve_results(dataset):
+    settings = ExperimentSettings.from_dict({
+        "models": ["unet", "mae"], "split": {"train_ratio": 0.6, "val_ratio": 0.1},
+        "train": {**SMALL_TRAIN, "n_seeds": 2, "curve_counts": [4, 5, 99]}})
+    events = []
+    result = run_experiment(dataset, settings, events.append)
+    total, test_wafers = len(result.split["train"]), len(result.split["test"])
+    curve = result.curve
+    assert set(curve["train_wafers"]) == {4, 5, total}
+    assert (curve.groupby("condition").size() == 3).all()
+    full = curve[curve["train_wafers"] == total].set_index("condition")["rmse_mean_nm"]
+    assert np.allclose(full, result.summary.set_index("condition")["rmse_mean_nm"][full.index])
+    bench = curve[curve["condition"] == "gpr_interaction|shot"]
+    assert bench["rmse_mean_nm"].nunique() == 1                       # 基準は学習 Wafer を使わない
+    assert len(result.curve_trend) == 2 + 2 + 1                       # 学習手法2、アンサンブル2、平均を差し引く GPR
+    assert set(result.curve_trend["total_verdict"]) <= {"改善", "悪化", "差は明確でない", "Wafer が少なく判定できません"}
+    assert test_wafers >= 2
+    assert len([e for e in events if e["type"] == "condition_end"]) == events[0]["n_conditions"] == 3 + 2 * 2 * 3
 
 
 def test_auto_representation_is_not_trained_twice():
@@ -207,13 +250,17 @@ def test_mixing_keeps_constant_effects_and_masks():
 
 
 def test_convergence_verdicts():
-    def history(scores):
-        return [{"stage": "regression", "stage_epoch": i + 1, "val_rmse_x_nm": v, "val_rmse_y_nm": v, "val_loss": v, "train_loss": v}
+    def history(scores, epochs=100, **extra):
+        return [{"stage": "regression", "stage_epoch": i + 1, "stage_epochs": epochs, "val_rmse_x_nm": v,
+                 "val_rmse_y_nm": v, "val_loss": v, "train_loss": v, **extra}
                 for i, v in enumerate(scores)]
     assert evaluation.convergence(history(np.linspace(3, 1, 100)), 20)["status"] == "未収束"
     assert evaluation.convergence(history([3, 2, 1] + [1.2] * 30), 20)["status"] == "収束"
     assert evaluation.convergence(history([3, 2, 1] + [0.999] * 30), 60)["status"] == "ほぼ収束"
     assert evaluation.convergence(history([3, 2]), 20)["status"] == "未収束"
+    # 始める前の重みが最良のまま打ち切った場合は、「最大エポックまで学習した」と書かない
+    unchanged = evaluation.convergence(history([1.2] * 20, best_epoch=0), 20)
+    assert "早期終了しました" in unchanged["detail"] and "事前学習の重み" in unchanged["detail"] and unchanged["best_epoch"] == 0
 
 
 def test_comparison_uses_paired_wafers():

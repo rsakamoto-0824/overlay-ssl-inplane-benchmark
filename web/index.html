@@ -136,6 +136,7 @@ FROM </textarea>
         <fieldset><legend>ガウス過程回帰（学習なし。Wafer ごとに当てはめ）</legend><div id="opt-gpr" class="checks"></div></fieldset>
         <fieldset><legend>自己教師あり学習のモデル</legend><div id="opt-model" class="checks"></div></fieldset>
         <fieldset><legend>学習の進め方</legend><div id="opt-regime" class="checks"></div></fieldset>
+        <fieldset><legend>アンサンブル（上で選んだ手法の組み合わせ。追加の学習は不要）</legend><div id="opt-ensemble" class="checks"></div></fieldset>
         <fieldset><legend>計測しない点の決め方</legend><div id="opt-mask" class="checks"></div></fieldset>
         <details>
           <summary>入力の作り方を変える</summary>
@@ -165,7 +166,7 @@ FROM </textarea>
         </div>
         <button id="btn-split">枚数を確かめる</button>
         <div id="split-counts" class="kpis"></div>
-        <p class="hint">残りがテストです。検証は学習の打ち切りに、テストは最後の評価だけに使います。実際のラインに近い評価には「Lot ごと」か「日時の順」が向きます。</p>
+        <p class="hint">残りがテストです。検証は最良のエポックとアンサンブルの重みを決めるために、テストは最後の評価だけに使います。実際のラインに近い評価には「Lot ごと」か「日時の順」が向きます。</p>
       </div>
     </div>
     <div class="card">
@@ -253,6 +254,20 @@ FROM </textarea>
           <canvas id="chart-radius" class="chart tallchart"></canvas>
           <p class="hint">外周（125 mm 以上）は傾向が急に変わるため、誤差が大きくなりやすい場所です。</p>
         </div>
+      </div>
+      <div class="card" id="curve-card">
+        <h2>学習データの量と誤差</h2>
+        <p id="curve-empty">データ量の評価はしていません。「3. 比較の条件」の「データ量の評価」に、試す Wafer 数を入れると計算します。</p>
+        <div id="curve-body">
+          <canvas id="chart-curve" class="chart tallchart"></canvas>
+          <div class="table-wrap"><table id="curve-table"></table></div>
+          <p class="hint">学習 Wafer だけを減らして学習し直した結果です。テスト Wafer・計測点・重みの更新回数はすべての枚数でそろえています。基準のガウス過程回帰はほかの Wafer を使わないので、枚数で変わりません。判定は Wafer ごとの差の Wilcoxon 検定（5%）です。</p>
+        </div>
+      </div>
+      <div class="card" id="ensemble-card">
+        <h2>アンサンブルの重み</h2>
+        <div class="table-wrap"><table id="ensemble-table"></table></div>
+        <p class="hint">「GPR＋学習」の重みです。「学習手法」は単純平均なので表には出しません。重みは、検証 Wafer の誤差が最も小さくなるように、計測しない割合ごとに決めています。テスト Wafer は使っていません。</p>
       </div>
       <div class="card">
         <h2>面内傾向の比較</h2>
