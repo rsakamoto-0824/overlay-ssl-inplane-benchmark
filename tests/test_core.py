@@ -16,10 +16,10 @@ from ovl_ssl.shot_linear import fit_shot_params, params_to_marks
 from ovl_ssl.split import split_wafers
 from ovl_ssl.training import Part, mix_wafers
 
-SMALL_MODELS = TrainSettings(hidden_dim=16, pt_blocks=1, unet_base_channels=8, mae_dim=16, mae_depth=1, mae_decoder_dim=16,
-                             mae_decoder_depth=1, pmae_dim=16, pmae_depth=1, pmae_decoder_depth=1, pmae_groups=24)
-SMALL_TRAIN = {"epochs": 2, "pretrain_epochs": 2, "hidden_dim": 16, "pt_blocks": 1, "unet_base_channels": 8, "mae_dim": 16,
-               "mae_depth": 1, "mae_decoder_dim": 16, "mae_decoder_depth": 1, "pmae_dim": 16, "pmae_depth": 1,
+SMALL_MODELS = TrainSettings(hidden_dim=16, pt_blocks=1, unet_base_channels=8, mae_dim=24, mae_depth=1, mae_decoder_dim=24,
+                             mae_decoder_depth=1, pmae_dim=24, pmae_depth=1, pmae_decoder_depth=1, pmae_groups=24)
+SMALL_TRAIN = {"epochs": 2, "pretrain_epochs": 2, "hidden_dim": 16, "pt_blocks": 1, "unet_base_channels": 8, "mae_dim": 24,
+               "mae_depth": 1, "mae_decoder_dim": 24, "mae_decoder_depth": 1, "pmae_dim": 24, "pmae_depth": 1,
                "pmae_decoder_depth": 1, "pmae_groups": 24, "eval_repeats": 2, "sweep_ratios": [0.5]}
 MARK_UV = torch.tensor([[-12.0, 15.0], [12.0, 15.0], [-12.0, -15.0], [12.0, -15.0]])
 

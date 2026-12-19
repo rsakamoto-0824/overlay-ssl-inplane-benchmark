@@ -57,7 +57,8 @@ const PARAM_GROUPS = [
   ] },
 ];
 // 「短時間の設定」で標準から変える値
-const QUICK_PRESET = { pretrain_epochs: 30, epochs: 60, patience: 20, eval_repeats: 1, sweep_ratios: [0.5, 0.7] };
+const QUICK_PRESET = { pretrain_epochs: 30, epochs: 60, patience: 20, eval_repeats: 1, sweep_ratios: [0.5, 0.7],
+  unet_base_channels: 32, mae_dim: 96, mae_decoder_dim: 48, pmae_dim: 96 };
 
 const Params = (() => {
   const section = (group) => group.section || "train";

@@ -23,7 +23,7 @@ def test_api_flow(tmp_path, monkeypatch):
     spread = client.get("/api/wafer_map?wafer=__std__").json()["dx"]
     assert all(v is None or v >= 0 for v in spread) and any(v is not None for v in spread)
     body = {"models": ["pointmae"], "gpr": {"variants": ["gpr_interaction"]},
-            "train": {"epochs": 2, "pretrain_epochs": 1, "pmae_dim": 16, "pmae_depth": 1, "eval_repeats": 1, "sweep_ratios": [0.5]}}
+            "train": {"epochs": 2, "pretrain_epochs": 1, "pmae_dim": 24, "pmae_depth": 1, "eval_repeats": 1, "sweep_ratios": [0.5]}}
     assert client.post("/api/train", json=body).status_code == 200
     started = time.time()
     while client.get("/api/progress").json()["status"] == "running":

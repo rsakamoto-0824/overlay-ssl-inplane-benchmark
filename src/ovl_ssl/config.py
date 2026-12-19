@@ -114,13 +114,13 @@ class GprSettings:
 @dataclass
 class TrainSettings:
     # 1段目：自己教師あり事前学習（隠した計測値の復元）
-    pretrain_epochs: int = 100
+    pretrain_epochs: int = 400
     pretrain_learning_rate: float = 1e-3
     pretrain_mask_ratio: float = 0.6
     # 2段目：回帰（計測した Shot から、計測していない Shot の値を推定）
-    epochs: int = 200
+    epochs: int = 300
     learning_rate: float = 3e-4     # 事前学習の重みを壊さないよう小さくする
-    patience: int = 40              # 検証RMSEが改善しないエポック数で打ち切り
+    patience: int = 80              # 検証RMSEが改善しないエポック数で打ち切り
     finetune_fraction: float = 1.0  # 回帰の学習に使う学習Waferの割合
     vary_ratio: bool = True         # 学習のたびに隠す割合を変え、1回の学習で複数の計測点数に対応させる
     # 共通
@@ -136,19 +136,19 @@ class TrainSettings:
     seed: int = 0
     # U-Net
     unet_depth: int = 2
-    unet_base_channels: int = 32    # 1段目のチャネル数（段ごとに2倍）
+    unet_base_channels: int = 64    # 1段目のチャネル数（段ごとに2倍）
     # MAE
-    mae_dim: int = 96
+    mae_dim: int = 192
     mae_depth: int = 4
-    mae_heads: int = 4
-    mae_decoder_dim: int = 64
+    mae_heads: int = 6
+    mae_decoder_dim: int = 96
     mae_decoder_depth: int = 2
     # PointMAE
     pmae_groups: int = 96           # 点のグループ（パッチ）の数
     pmae_group_size: int = 8        # 1グループの点数（大きいと隠した Shot の隣が必ず入り、隠す意味が薄れる）
-    pmae_dim: int = 96
+    pmae_dim: int = 192
     pmae_depth: int = 4
-    pmae_heads: int = 4
+    pmae_heads: int = 6
     pmae_decoder_depth: int = 2
     # Point Transformer
     hidden_dim: int = 64

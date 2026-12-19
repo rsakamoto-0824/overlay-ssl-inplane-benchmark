@@ -1,6 +1,6 @@
 """模擬データでの比較検証を、アプリと同じ手順（読込 → 前処理 → 学習 → 保存）でまとめて実行する。
 
-    .venv/bin/python docs/validation/run_demo_comparison.py --shared 0 0.5 0.9 --seeds 2
+    .venv/bin/python docs/validation/run_demo_comparison.py --shared 0.5 0 0.9 --scratch-at 0.5
 
 結果はアプリの保存先（results/<日時>/）に入り、アプリの「保存した結果を開く」で表示できる。
 まとめの表は docs/validation/demo_comparison.csv に書き出す。
@@ -35,7 +35,7 @@ def post(client: TestClient, path: str, body: dict) -> dict:
 def run(client: TestClient, args, shared: float) -> tuple[pd.DataFrame, pd.DataFrame]:
     post(client, "/api/load/demo", {"scenario": "production", "wafers": args.wafers, "shared_ratio": shared, "seed": args.data_seed})
     post(client, "/api/preprocess", {})
-    post(client, "/api/train", {"regimes": args.regimes, "train": {"n_seeds": args.seeds}})
+    post(client, "/api/train", {"regimes": ["pretrain"] + (["scratch"] if shared in args.scratch_at else []), "train": {"n_seeds": args.seeds}})
     printed: set[str] = set()
     while True:
         p = client.get("/api/progress").json()
@@ -59,11 +59,11 @@ def run(client: TestClient, args, shared: float) -> tuple[pd.DataFrame, pd.DataF
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--shared", type=float, nargs="+", default=[0.0, 0.5, 0.9], help="Wafer 間で共通する傾向の割合")
+    parser.add_argument("--shared", type=float, nargs="+", default=[0.5, 0.0, 0.9], help="Wafer 間で共通する傾向の割合")
     parser.add_argument("--wafers", type=int, default=150)
     parser.add_argument("--data-seed", type=int, default=0)
-    parser.add_argument("--seeds", type=int, default=2, help="学習の繰り返し")
-    parser.add_argument("--regimes", nargs="+", default=["pretrain", "scratch"])
+    parser.add_argument("--seeds", type=int, default=1, help="学習の繰り返し")
+    parser.add_argument("--scratch-at", type=float, nargs="*", default=[0.5], help="事前学習なしとも比べる条件")
     args = parser.parse_args()
     client = TestClient(server.app)
     summaries, sweeps = [], []
