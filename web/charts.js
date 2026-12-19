@@ -2,16 +2,15 @@
 "use strict";
 
 const Charts = (() => {
-  const FONT = '12px "Segoe UI", "Hiragino Sans", "Meiryo", sans-serif';
+  const FONT = '13px "Segoe UI", "Hiragino Sans", "Meiryo", sans-serif';
   const PAD = { left: 56, right: 16, top: 26, bottom: 36 };
   const WAFER_RADIUS_MM = 150;
-  const MARKER_RADIUS = 4;
   const MAX_ARROW_MM = 18;
-  const DOT_RADIUS_MM = 2.5;   // 隣の Shot の Mark とは約 2 mm しか離れないため小さめ
   const HIT_RADIUS_PX = 10;
 
   const css = (name) => getComputedStyle(document.body).getPropertyValue(name).trim();
-  const series = (i) => css(`--series-${(i % 4) + 1}`);
+  const series = (i) => css(`--series-${i + 1}`);
+  const END_LABEL_GAP_PX = 16;
 
   function setup(canvas) {
     const dpr = window.devicePixelRatio || 1;
@@ -72,24 +71,37 @@ const Charts = (() => {
     canvas.onmousemove = null;
   }
 
-  // ---- 折れ線（横軸はエポック） ----
+  // 文字が幅に収まるよう末尾を省く
+  function fitText(ctx, text, width) {
+    let s = text;
+    while (ctx.measureText(s).width > width && s.length > 4) s = s.slice(0, -2);
+    return s === text ? s : s + "…";
+  }
+
+  // ---- 折れ線 ----
+  // opts: {series: [{name, color, points: [[x, y]], dash, width}], xLabel, yLabel, logY, zeroBase, markers,
+  //        categories: 横軸が区分のときの名前, vline: 点線の位置, divider: 実線の位置, endLabels: 右端に名前を書く}
   function line(canvas, opts) {
     const list = (opts.series || []).filter((s) => s.points.length);
     if (!list.length) return drawEmpty(canvas, "データがありません");
     const { ctx, w, h } = setup(canvas);
+    const labelW = opts.endLabels ? Math.min(230, w * 0.36) : 0;
+    const pad = { ...PAD, right: PAD.right + labelW };
     const logY = !!opts.logY;
     const ty = (v) => (logY ? Math.log10(Math.max(v, 1e-12)) : v);
     const xs = list.flatMap((s) => s.points.map((p) => p[0]));
     const ys = list.flatMap((s) => s.points.map((p) => ty(p[1]))).filter(Number.isFinite);
     let x0 = Math.min(...xs), x1 = Math.max(...xs);
     if (x0 === x1) x1 = x0 + 1;
+    if (opts.categories) { x0 -= 0.35; x1 += 0.35; }
     let y0 = Math.min(...ys), y1 = Math.max(...ys);
     if (!logY && opts.zeroBase) y0 = Math.min(0, y0);
     const span = y1 - y0 || 1;
-    y0 -= span * 0.05; y1 += span * 0.05;
-    const pw = w - PAD.left - PAD.right, ph = h - PAD.top - PAD.bottom;
-    const sx = (v) => PAD.left + ((v - x0) / (x1 - x0)) * pw;
-    const sy = (v) => PAD.top + (1 - (ty(v) - y0) / (y1 - y0)) * ph;
+    if (!opts.zeroBase || logY) y0 -= span * 0.05;
+    y1 += span * 0.05;
+    const pw = w - pad.left - pad.right, ph = h - pad.top - pad.bottom;
+    const sx = (v) => pad.left + ((v - x0) / (x1 - x0)) * pw;
+    const sy = (v) => pad.top + (1 - (ty(v) - y0) / (y1 - y0)) * ph;
 
     // 目盛りと格子（控えめに）
     ctx.strokeStyle = css("--grid"); ctx.fillStyle = css("--text-secondary"); ctx.lineWidth = 1;
@@ -97,30 +109,36 @@ const Charts = (() => {
     const yt = logY ? logTicks(y0, y1) : niceTicks(y0, y1);
     yt.forEach((t) => {
       if (t < y0 || t > y1) return;
-      const yy = PAD.top + (1 - (t - y0) / (y1 - y0)) * ph;
-      ctx.beginPath(); ctx.moveTo(PAD.left, yy); ctx.lineTo(w - PAD.right, yy); ctx.stroke();
-      ctx.fillText(logY ? fmt(Math.pow(10, t)) : fmt(t), PAD.left - 6, yy);
+      const yy = pad.top + (1 - (t - y0) / (y1 - y0)) * ph;
+      ctx.beginPath(); ctx.moveTo(pad.left, yy); ctx.lineTo(pad.left + pw, yy); ctx.stroke();
+      ctx.fillText(logY ? fmt(Math.pow(10, t)) : fmt(t), pad.left - 6, yy);
     });
     ctx.textAlign = "center"; ctx.textBaseline = "top";
-    niceTicks(x0, x1, 6).forEach((t) => { if (t >= x0 && t <= x1) ctx.fillText(fmt(t), sx(t), h - PAD.bottom + 6); });
-    if (opts.xLabel) ctx.fillText(opts.xLabel, PAD.left + pw / 2, h - 14);
+    if (opts.categories) opts.categories.forEach((c, i) => ctx.fillText(c, sx(i), h - pad.bottom + 6));
+    else niceTicks(x0, x1, 6).forEach((t) => { if (t >= x0 && t <= x1) ctx.fillText(fmt(t), sx(t), h - pad.bottom + 6); });
+    if (opts.xLabel) ctx.fillText(opts.xLabel, pad.left + pw / 2, h - 15);
     if (opts.yLabel) { ctx.textAlign = "left"; ctx.fillText(opts.yLabel, 4, 6); }
 
-    if (opts.vline != null) {
-      ctx.strokeStyle = css("--text-secondary"); ctx.setLineDash([4, 4]);
-      ctx.beginPath(); ctx.moveTo(sx(opts.vline), PAD.top); ctx.lineTo(sx(opts.vline), PAD.top + ph); ctx.stroke();
-      ctx.setLineDash([]);
-    }
+    const vertical = (x, dash) => {
+      ctx.strokeStyle = css("--text-secondary"); ctx.lineWidth = 1; ctx.setLineDash(dash);
+      ctx.beginPath(); ctx.moveTo(sx(x), pad.top); ctx.lineTo(sx(x), pad.top + ph); ctx.stroke(); ctx.setLineDash([]);
+    };
+    if (opts.vline != null) vertical(opts.vline, [4, 4]);
+    if (opts.divider != null) vertical(opts.divider, []);
     list.forEach((s) => {
-      ctx.strokeStyle = s.color; ctx.lineWidth = 2; ctx.lineJoin = "round";
+      ctx.strokeStyle = s.color; ctx.lineWidth = s.width || 2; ctx.lineJoin = "round"; ctx.setLineDash(s.dash || []);
       ctx.beginPath();
       s.points.forEach((p, i) => (i ? ctx.lineTo(sx(p[0]), sy(p[1])) : ctx.moveTo(sx(p[0]), sy(p[1]))));
-      ctx.stroke();
+      ctx.stroke(); ctx.setLineDash([]);
+      if (opts.markers) s.points.forEach((p) => {
+        ctx.beginPath(); ctx.arc(sx(p[0]), sy(p[1]), 4, 0, Math.PI * 2); ctx.fillStyle = s.color; ctx.fill();
+        ctx.lineWidth = 2; ctx.strokeStyle = css("--surface-1"); ctx.stroke();
+      });
     });
-    // 凡例（2系列以上）
-    if (list.length > 1) {
+    if (opts.endLabels) drawEndLabels(ctx, list, sx, sy, pad.left + pw + 8, labelW - 8, pad.top, pad.top + ph);
+    else if (list.length > 1) {
       const widths = list.map((s) => ctx.measureText(s.name).width + 34);
-      let lx = w - PAD.right - widths.reduce((a, b) => a + b, 0) + 16;
+      let lx = pad.left + pw - widths.reduce((a, b) => a + b, 0) + 16;
       ctx.textBaseline = "middle"; ctx.textAlign = "left";
       list.forEach((s, i) => {
         ctx.fillStyle = s.color; ctx.fillRect(lx, 10, 14, 3);
@@ -129,67 +147,75 @@ const Charts = (() => {
       });
     }
     attachHover(canvas, (mx) => {
-      if (mx < PAD.left || mx > w - PAD.right) return null;
-      const xv = x0 + ((mx - PAD.left) / pw) * (x1 - x0);
-      const rows = list.map((s) => {
-        let best = s.points[0];
-        s.points.forEach((p) => { if (Math.abs(p[0] - xv) < Math.abs(best[0] - xv)) best = p; });
-        return { s, p: best };
-      });
-      return `<b>${esc(opts.xLabel || "x")} ${fmt(rows[0].p[0])}</b><br>` +
-        rows.map((r) => `<span class="sw" style="background:${r.s.color}"></span>${esc(r.s.name)}: ${fmt(r.p[1])}`).join("<br>");
+      if (mx < pad.left - 6 || mx > pad.left + pw + 6) return null;
+      const xv = x0 + ((mx - pad.left) / pw) * (x1 - x0);
+      const rows = list.map((s) => ({ s, p: s.points.reduce((a, b) => (Math.abs(b[0] - xv) < Math.abs(a[0] - xv) ? b : a)) }));
+      const title = opts.categories ? opts.categories[rows[0].p[0]] : `${opts.xLabel || "x"} ${fmt(rows[0].p[0])}`;
+      return `<b>${esc(title)}</b><br>` + rows.sort((a, b) => b.p[1] - a.p[1]).map((r) =>
+        `<span class="sw" style="background:${r.s.color}"></span>${esc(r.s.name)}: ${fmt(r.p[1])}`).join("<br>");
+    });
+  }
+
+  // 線の右端に名前を書く。重なる名前は上下にずらし、線で結ぶ
+  function drawEndLabels(ctx, list, sx, sy, x, width, top, bottom) {
+    const items = list.map((s) => {
+      const p = s.points.reduce((a, b) => (b[0] > a[0] ? b : a));
+      return { s, px: sx(p[0]), py: sy(p[1]), y: sy(p[1]) };
+    }).sort((a, b) => a.y - b.y);
+    items.forEach((it, i) => { it.y = Math.max(it.y, i ? items[i - 1].y + END_LABEL_GAP_PX : top); });
+    const over = items[items.length - 1].y - bottom;
+    if (over > 0) for (let i = items.length - 1, limit = bottom; i >= 0; i--, limit -= END_LABEL_GAP_PX) items[i].y = Math.min(items[i].y, limit);
+    ctx.textAlign = "left"; ctx.textBaseline = "middle";
+    items.forEach((it) => {
+      ctx.strokeStyle = it.s.color; ctx.lineWidth = 2; ctx.setLineDash(it.s.dash || []);
+      ctx.beginPath(); ctx.moveTo(x, it.y); ctx.lineTo(x + 16, it.y); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = css("--text-primary");
+      ctx.fillText(fitText(ctx, it.s.name, width - 22), x + 20, it.y);
     });
   }
 
   // ---- 横向きの棒（条件名が長いため横向き） ----
+  // opts: {categories, values, colors, reference: 基準の値（縦線）, xLabel}
   function hbar(canvas, opts) {
     const cats = opts.categories || [];
     if (!cats.length) return drawEmpty(canvas, "データがありません");
     const { ctx, w, h } = setup(canvas);
-    const labelW = Math.min(360, w * 0.45);
-    const left = labelW + 10, right = 50, top = 28, bottom = 30;
+    const labelW = Math.min(400, w * 0.42);
+    const left = labelW + 10, right = 60, top = 10, bottom = 34;
     const pw = w - left - right, ph = h - top - bottom;
-    const max = Math.max(...opts.series.flatMap((s) => s.values).filter(Number.isFinite), 1e-9) * 1.05;
-    const band = ph / cats.length;
-    const n = opts.series.length;
-    const gap = 2;
-    const barH = Math.max(3, Math.min(14, (band - 6 - gap * (n - 1)) / n));
+    const max = Math.max(...opts.values.filter(Number.isFinite), 1e-9) * 1.02;
+    const band = ph / cats.length, barH = Math.max(6, Math.min(20, band - 10));
     const sx = (v) => left + (v / max) * pw;
     ctx.strokeStyle = css("--grid"); ctx.fillStyle = css("--text-secondary"); ctx.textAlign = "center"; ctx.textBaseline = "top";
     niceTicks(0, max, 6).forEach((t) => {
       if (t > max) return;
       ctx.beginPath(); ctx.moveTo(sx(t), top); ctx.lineTo(sx(t), top + ph); ctx.stroke();
-      ctx.fillText(fmt(t), sx(t), top + ph + 6);
+      ctx.fillText(fmt(t), sx(t), top + ph + 4);
     });
-    if (opts.xLabel) { ctx.textAlign = "right"; ctx.fillText(opts.xLabel, w - right, h - 14); }
-    const hits = [];
+    if (opts.xLabel) { ctx.textAlign = "right"; ctx.fillText(opts.xLabel, left + pw, h - 14); }
     cats.forEach((c, i) => {
-      const yc = top + band * i + band / 2;
-      ctx.fillStyle = opts.highlight === i ? css("--text-primary") : css("--text-secondary");
-      ctx.textAlign = "right"; ctx.textBaseline = "middle";
-      let label = c;
-      while (ctx.measureText(label).width > labelW - 4 && label.length > 4) label = label.slice(0, -2);
-      if (label !== c) label += "…";
-      ctx.fillText(label, left - 8, yc);
-      const groupH = n * barH + (n - 1) * gap;
-      opts.series.forEach((s, j) => {
-        const v = s.values[i];
-        if (!Number.isFinite(v)) return;
-        const y = yc - groupH / 2 + j * (barH + gap);
-        ctx.fillStyle = s.color;
-        roundRight(ctx, left, y, sx(v) - left, barH, Math.min(4, barH / 2));
-        hits.push({ x0: left, x1: Math.max(sx(v), left + 6), y0: y - 1, y1: y + barH + 1, c, s, v });
-      });
+      const yc = top + band * (i + 0.5), v = opts.values[i];
+      ctx.fillStyle = css("--text-primary"); ctx.textAlign = "right"; ctx.textBaseline = "middle";
+      ctx.fillText(fitText(ctx, c, labelW - 4), left - 8, yc);
+      if (!Number.isFinite(v)) return;
+      ctx.fillStyle = opts.colors[i];
+      roundRight(ctx, left, yc - barH / 2, sx(v) - left, barH, 4);
     });
-    let lx = left; ctx.textAlign = "left"; ctx.textBaseline = "middle";
-    opts.series.forEach((s) => {
-      ctx.fillStyle = s.color; ctx.fillRect(lx, 10, 12, 8);
-      ctx.fillStyle = css("--text-primary"); ctx.fillText(s.name, lx + 16, 14);
-      lx += ctx.measureText(s.name).width + 32;
+    if (Number.isFinite(opts.reference)) {
+      ctx.strokeStyle = css("--text-primary"); ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.moveTo(sx(opts.reference), top); ctx.lineTo(sx(opts.reference), top + ph); ctx.stroke(); ctx.setLineDash([]);
+    }
+    // 数値は基準の線より後に、下地を敷いて書く（線と重なって読めなくならないように）
+    ctx.textAlign = "left"; ctx.textBaseline = "middle";
+    opts.values.forEach((v, i) => {
+      if (!Number.isFinite(v)) return;
+      const yc = top + band * (i + 0.5), text = v.toFixed(3);
+      ctx.fillStyle = css("--surface-1"); ctx.fillRect(sx(v) + 4, yc - 9, ctx.measureText(text).width + 4, 18);
+      ctx.fillStyle = css("--text-primary"); ctx.fillText(text, sx(v) + 6, yc);
     });
     attachHover(canvas, (mx, my) => {
-      const hit = hits.find((b) => mx >= b.x0 && mx <= b.x1 + 4 && my >= b.y0 && my <= b.y1);
-      return hit ? `<b>${esc(hit.c)}</b><br><span class="sw" style="background:${hit.s.color}"></span>${esc(hit.s.name)}: ${fmt(hit.v)}` : null;
+      const i = Math.floor((my - top) / band);
+      return i >= 0 && i < cats.length && mx > left ? `<b>${esc(cats[i])}</b><br>${fmt(opts.values[i])} nm` : null;
     });
   }
 
@@ -207,8 +233,8 @@ const Charts = (() => {
     const cats = opts.categories || [];
     if (!cats.length) return drawEmpty(canvas, "データがありません");
     const { ctx, w, h } = setup(canvas);
-    const labelW = Math.min(360, w * 0.45);
-    const left = labelW + 10, right = 30, top = 12, bottom = 30;
+    const labelW = Math.min(400, w * 0.42);
+    const left = labelW + 10, right = 30, top = 12, bottom = 34;
     const pw = w - left - right, ph = h - top - bottom;
     const all = opts.values.flat().filter(Number.isFinite);
     const max = Math.max(...all, 1e-9) * 1.05;
@@ -225,11 +251,8 @@ const Charts = (() => {
     cats.forEach((c, i) => {
       const vals = opts.values[i].filter(Number.isFinite).sort((a, b) => a - b);
       const yc = top + band * i + band / 2;
-      ctx.fillStyle = css("--text-secondary"); ctx.textAlign = "right"; ctx.textBaseline = "middle";
-      let label = c;
-      while (ctx.measureText(label).width > labelW - 4 && label.length > 4) label = label.slice(0, -2);
-      if (label !== c) label += "…";
-      ctx.fillText(label, left - 8, yc);
+      ctx.fillStyle = css("--text-primary"); ctx.textAlign = "right"; ctx.textBaseline = "middle";
+      ctx.fillText(fitText(ctx, c, labelW - 4), left - 8, yc);
       if (!vals.length) return;
       const q = (p) => vals[Math.min(vals.length - 1, Math.max(0, Math.round(p * (vals.length - 1))))];
       const [mn, q1, md, q3, mx] = [vals[0], q(0.25), q(0.5), q(0.75), vals[vals.length - 1]];
@@ -260,68 +283,65 @@ const Charts = (() => {
     return `rgb(${c[0]},${c[1]},${c[2]})`;
   }
 
+  // 大きさ（0以上）の色：1色の濃淡
+  function sequentialColor(t) {
+    const low = hexToRgb(css("--seq-low")), high = hexToRgb(css("--seq-high"));
+    const a = Math.max(0, Math.min(1, t));
+    return `rgb(${low.map((c, i) => Math.round(c + (high[i] - c) * a)).join(",")})`;
+  }
+
+  // 色の範囲：外れた点に引きずられないよう 98% 点を使う
+  function robustLimit(values) {
+    const abs = values.filter(Number.isFinite).map(Math.abs).sort((a, b) => a - b);
+    return (abs.length && (abs[Math.floor(abs.length * 0.98)] || abs[abs.length - 1])) || 1;
+  }
+
   // ---- Wafer Map ----
-  // opts: {x, y, dx, dy, view: "vector"|"dx"|"dy", ring: bool[], cross: [{x,y,label}], vectorScale, colorLimit, onlyRing}
+  // opts: {x, y, dx, dy, tiles: [[x0,y0,x1,y1]], view: "vector"|"dx"|"dy", measured: bool[]（計測した点に印）,
+  //        cross: [{x,y,label}], vectorScale, colorLimit, sequential: 0以上の値として塗る}
   function waferMap(canvas, opts) {
     const { ctx, w, h } = setup(canvas);
     const size = Math.min(w, h);
-    const margin = 18;
+    const margin = 8;
     const scale = (size / 2 - margin) / WAFER_RADIUS_MM;      // px / mm
     const cx = w / 2, cy = h / 2;
     const px = (x) => cx + x * scale, py = (y) => cy - y * scale;
     ctx.strokeStyle = css("--border"); ctx.lineWidth = 1;
     ctx.beginPath(); ctx.arc(cx, cy, WAFER_RADIUS_MM * scale, 0, Math.PI * 2); ctx.stroke();
     const n = opts.x.length;
-    const show = (i) => (!opts.onlyRing || (opts.ring && opts.ring[i]));
     const hits = [];
     if (opts.view === "vector") {
       // ベクトルの倍率：指定がなければ最大長が約 18 mm（Shot 1個分弱）になるように
-      let vs = opts.vectorScale;
-      if (!vs) {
-        let maxLen = 0;
-        for (let i = 0; i < n; i++) if (show(i) && Number.isFinite(opts.dx[i])) maxLen = Math.max(maxLen, Math.hypot(opts.dx[i], opts.dy[i] || 0));
-        vs = maxLen > 0 ? MAX_ARROW_MM / maxLen : 1;      // mm / nm
-      }
+      const vs = opts.vectorScale || vectorScale([opts]);
       ctx.strokeStyle = css("--text-primary"); ctx.lineWidth = 1.2;
       for (let i = 0; i < n; i++) {
-        if (!show(i) || !Number.isFinite(opts.dx[i]) || !Number.isFinite(opts.dy[i])) continue;
+        if (!Number.isFinite(opts.dx[i]) || !Number.isFinite(opts.dy[i])) continue;
         const x0 = px(opts.x[i]), y0 = py(opts.y[i]);
-        const x1 = px(opts.x[i] + opts.dx[i] * vs), y1 = py(opts.y[i] + opts.dy[i] * vs);
-        arrow(ctx, x0, y0, x1, y1);
+        arrow(ctx, x0, y0, px(opts.x[i] + opts.dx[i] * vs), py(opts.y[i] + opts.dy[i] * vs));
         hits.push({ x: x0, y: y0, i });
       }
       drawScaleBar(ctx, w, h, vs * scale);
-      opts.usedVectorScale = vs;
     } else {
-      const key = opts.view;
-      const vals = opts[key];
-      let lim = opts.colorLimit;
-      if (!lim) {
-        const abs = [];
-        for (let i = 0; i < n; i++) if (show(i) && Number.isFinite(vals[i])) abs.push(Math.abs(vals[i]));
-        abs.sort((a, b) => a - b);
-        lim = abs.length ? abs[Math.floor(abs.length * 0.98)] || abs[abs.length - 1] : 1;
-        lim = lim || 1;
-      }
-      const r = Math.max(3, scale * DOT_RADIUS_MM);
+      const vals = opts[opts.view];
+      const lim = opts.colorLimit || robustLimit(vals);
+      const color = (v) => (opts.sequential ? sequentialColor(v / lim) : divergingColor(v / lim));
+      ctx.save();
+      ctx.beginPath(); ctx.arc(cx, cy, WAFER_RADIUS_MM * scale, 0, Math.PI * 2); ctx.clip();
       for (let i = 0; i < n; i++) {
-        if (!show(i) || !Number.isFinite(vals[i])) continue;
-        ctx.fillStyle = divergingColor(vals[i] / lim);
-        // 隠した点は四角、見えている点は丸（色に頼らず形で区別）
-        if (opts.ring && opts.ring[i]) ctx.fillRect(px(opts.x[i]) - r, py(opts.y[i]) - r, 2 * r, 2 * r);
-        else { ctx.beginPath(); ctx.arc(px(opts.x[i]), py(opts.y[i]), r, 0, Math.PI * 2); ctx.fill(); }
+        if (!Number.isFinite(vals[i])) continue;
+        ctx.fillStyle = color(vals[i]);
+        const [x0, y0, x1, y1] = opts.tiles[i];
+        // すき間に下地が見えないよう、わずかに広げて塗る
+        ctx.fillRect(px(x0) - 0.3, py(y1) - 0.3, (x1 - x0) * scale + 0.6, (y1 - y0) * scale + 0.6);
         hits.push({ x: px(opts.x[i]), y: py(opts.y[i]), i });
       }
-      drawColorBar(ctx, w, h, lim);
-      opts.usedColorLimit = lim;
+      ctx.restore();
+      drawColorBar(ctx, w, h, lim, !!opts.sequential, color);
     }
-    if (opts.ring && opts.view === "vector") {
-      // 隠した点の印は色に頼らない中立色の細い輪（発散カラーの赤と混同しないため）
-      ctx.strokeStyle = css("--text-primary"); ctx.lineWidth = 1;
-      const ringR = MARKER_RADIUS;
-      for (let i = 0; i < n; i++) {
-        if (!opts.ring[i] || opts.onlyRing) continue;
-        ctx.beginPath(); ctx.arc(px(opts.x[i]), py(opts.y[i]), ringR, 0, Math.PI * 2); ctx.stroke();
+    if (opts.measured) {
+      ctx.fillStyle = css("--text-primary");
+      for (let i = 0; i < n; i++) if (opts.measured[i]) {
+        ctx.beginPath(); ctx.arc(px(opts.x[i]), py(opts.y[i]), Math.max(1.5, scale * 1.6), 0, Math.PI * 2); ctx.fill();
       }
     }
     (opts.cross || []).forEach((c) => {
@@ -339,7 +359,12 @@ const Charts = (() => {
       const extra = opts.tooltipExtra ? opts.tooltipExtra(i) : "";
       return `x ${opts.x[i].toFixed(1)} mm, y ${opts.y[i].toFixed(1)} mm<br>X ${fmtNum(opts.dx[i])} nm / Y ${fmtNum(opts.dy[i])} nm${extra}`;
     });
-    return opts;
+  }
+
+  // 複数の図で共通に使うベクトルの倍率（mm / nm）
+  function vectorScale(maps) {
+    const lengths = maps.flatMap((m) => m.dx.map((v, i) => Math.hypot(v, m.dy[i]))).filter(Number.isFinite);
+    return lengths.length && Math.max(...lengths) > 0 ? MAX_ARROW_MM / robustLimit(lengths) : 1;
   }
   const fmtNum = (v) => (Number.isFinite(v) ? v.toFixed(2) : "—");
 
@@ -364,12 +389,16 @@ const Charts = (() => {
     ctx.fillText(`${fmt(nm)} nm`, w - 16, h - 18);
   }
 
-  function drawColorBar(ctx, w, h, lim) {
-    const bw = 110, bh = 8, x = w - bw - 14, y = h - 22;
-    for (let i = 0; i < bw; i++) { ctx.fillStyle = divergingColor((i / (bw - 1)) * 2 - 1); ctx.fillRect(x + i, y, 1, bh); }
+  function drawColorBar(ctx, w, h, lim, sequential, color) {
+    const bw = Math.min(110, w * 0.35), bh = 8, x = w - bw - 6, y = h - 24;
+    for (let i = 0; i < bw; i++) {
+      const t = i / (bw - 1);
+      ctx.fillStyle = color((sequential ? t : t * 2 - 1) * lim);
+      ctx.fillRect(x + i, y, 1.5, bh);
+    }
     ctx.fillStyle = css("--text-secondary"); ctx.textBaseline = "top";
-    ctx.textAlign = "left"; ctx.fillText(`−${fmt(lim)}`, x, y + bh + 2);
-    ctx.textAlign = "right"; ctx.fillText(`+${fmt(lim)} nm`, x + bw, y + bh + 2);
+    ctx.textAlign = "left"; ctx.fillText(sequential ? "0" : `−${fmt(lim)}`, x, y + bh + 2);
+    ctx.textAlign = "right"; ctx.fillText(`${sequential ? "" : "+"}${fmt(lim)} nm`, x + bw, y + bh + 2);
   }
 
   // ---- 表の中の小さな折れ線（検証RMSEの推移） ----
@@ -387,5 +416,5 @@ const Charts = (() => {
     ctx.stroke();
   }
 
-  return { line, hbar, box, waferMap, sparkline, series, css, esc, drawEmpty };
+  return { line, hbar, box, waferMap, vectorScale, robustLimit, sparkline, series, css, esc, drawEmpty };
 })();

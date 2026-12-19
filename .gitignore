@@ -14,3 +14,8 @@ src-tauri/gen/
 
 # スライド生成の作業出力
 docs/slides/_src/out/
+
+# 配布版の作成物
+build/
+dist/
+package-lock.json

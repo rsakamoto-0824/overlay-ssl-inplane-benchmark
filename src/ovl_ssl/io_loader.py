@@ -25,16 +25,34 @@ def load_excel(source: str | Path | bytes, sheet: str | int = 0) -> pd.DataFrame
     return normalize_table(raw)
 
 
-def load_odbc(sql: str, connection_string: str | None = None) -> pd.DataFrame:
-    """ODBC（SQL Server など）で SQL を実行し、結果を標準項目に整える。
+def list_odbc_sources() -> dict:
+    """この PC に登録済みの ODBC データソース（DSN）と、環境変数の設定の有無。"""
+    try:
+        import pyodbc
+        sources = sorted(pyodbc.dataSources())
+        error = ""
+    except Exception as exc:      # ODBC の仕組み自体が入っていない PC でも画面は使えるようにする
+        sources, error = [], str(exc)
+    return {"sources": sources, "env_ready": bool(os.environ.get(ODBC_ENV_VAR)), "error": error}
 
-    接続文字列はソースに書かず、環境変数 OVL_ODBC_CONN から読む。
-    """
+
+def odbc_connection_string(dsn: str = "") -> str:
+    """DSN 名（Windows 認証）か、環境変数の接続文字列。パスワードは画面では受け取らない。"""
+    if dsn:
+        if dsn not in list_odbc_sources()["sources"]:
+            raise ValueError(f"ODBC データソースが見つかりません: {dsn}")
+        return f"DSN={dsn};Trusted_Connection=yes"
+    conn_str = os.environ.get(ODBC_ENV_VAR, "")
+    if not conn_str:
+        raise ValueError(f"ODBC データソースを選ぶか、環境変数 {ODBC_ENV_VAR} に接続文字列を設定してください。")
+    return conn_str
+
+
+def load_odbc(sql: str, dsn: str = "") -> pd.DataFrame:
+    """ODBC（SQL Server など）で SQL を実行し、結果を標準項目に整える。"""
     if not sql or not sql.strip():
         raise ValueError("SQL が空です。")
-    conn_str = connection_string or os.environ.get(ODBC_ENV_VAR, "")
-    if not conn_str:
-        raise ValueError(f"環境変数 {ODBC_ENV_VAR} に ODBC 接続文字列を設定してください。")
+    conn_str = odbc_connection_string(dsn)
     import pyodbc  # Windows では ODBC Driver for SQL Server が必要
 
     with pyodbc.connect(conn_str, timeout=ODBC_TIMEOUT_SEC) as conn:

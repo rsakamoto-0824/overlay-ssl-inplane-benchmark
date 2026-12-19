@@ -1,6 +1,6 @@
 [package]
 name = "overlay-ssl-eval"
-version = "0.1.0"
+version = "0.2.0"
 description = "Overlay 面内推定 評価アプリ（Tauri の外枠。計算は Python のローカルサーバー）"
 edition = "2021"
 

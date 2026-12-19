@@ -9,30 +9,35 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import subprocess
+import sys
 import threading
 import time
 import traceback
+import warnings
 import webbrowser
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import demo_data, experiment, io_loader
 from .config import (
-    MASK_MODES, MODELS, REPRESENTATIONS, RESULTS_DIR, SERVER_HOST, SERVER_PORT, SHOT_PARAM_NAMES,
-    ExperimentSettings, PreprocessSettings, SplitSettings,
+    GPR_BENCHMARK, GPR_KERNELS, GPR_VARIANTS, MASK_MODES, MODELS, REGIMES, REPRESENTATIONS, RESULTS_DIR, SERVER_HOST,
+    SERVER_PORT, WEB_DIR, ExperimentSettings, PreprocessSettings, SplitSettings,
 )
 from .preprocess import WaferDataset, preprocess, summary_table
+from .shot_layout import mark_tiles
 from .split import split_table, split_wafers
 
-WEB_DIR = Path(__file__).resolve().parents[2] / "web"
 MAX_OUTLIER_ROWS = 2000
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+MIN_DEMO_WAFERS, MAX_DEMO_WAFERS = 3, 500
+MEAN_MAP, STD_MAP = "__mean__", "__std__"     # 前処理の Wafer Map で選べる、全 Wafer の平均・標準偏差
 EXCEL_POINT_REPEAT = 0          # Excel にはテスト点の最初の隠し方だけを書く（行数制限のため）
 
 
@@ -58,7 +63,7 @@ class AppState:
 
 
 STATE = AppState()
-app = FastAPI(title="Overlay 面内推定 自己教師あり学習 評価")
+app = FastAPI(title="重ね合わせ 面内推定の比較")
 
 
 # ---------- 共通 ----------
@@ -110,19 +115,21 @@ def _loaded(table: pd.DataFrame, source: str) -> JSONResponse:
 @app.get("/api/options")
 def options():
     return ok({"representations": REPRESENTATIONS, "models": MODELS, "mask_modes": MASK_MODES,
-               "defaults": ExperimentSettings().to_dict(), "shot_params": SHOT_PARAM_NAMES})
+               "regimes": REGIMES, "gpr_variants": GPR_VARIANTS, "gpr_kernels": GPR_KERNELS,
+               "gpr_benchmark": GPR_BENCHMARK, "scenarios": demo_data.SCENARIOS,
+               "defaults": ExperimentSettings().to_dict(), "odbc": io_loader.list_odbc_sources()})
 
 
 # ---------- 1. 読み込み ----------
 @app.post("/api/load/excel")
-async def load_excel(file: UploadFile = File(...)):
+async def load_excel(file: UploadFile = File(...), sheet: str = Form("")):
     content = await file.read()
     if len(content) > MAX_UPLOAD_BYTES:
         fail("ファイルが大きすぎます（200 MB まで）。")
     if not (file.filename or "").lower().endswith((".xlsx", ".xlsm", ".xls")):
         fail("Excel ファイル（.xlsx）を選んでください。")
     try:
-        table = io_loader.load_excel(content)
+        table = io_loader.load_excel(content, sheet.strip() or 0)
     except Exception as exc:  # 読み込みエラーは画面に表示する
         fail(f"Excel を読めませんでした: {exc}")
     return _loaded(table, f"Excel: {file.filename}")
@@ -131,19 +138,40 @@ async def load_excel(file: UploadFile = File(...)):
 @app.post("/api/load/odbc")
 def load_odbc(body: dict):
     try:
-        table = io_loader.load_odbc(body.get("sql", ""))
+        table = io_loader.load_odbc(body.get("sql", ""), str(body.get("dsn", "")))
     except Exception as exc:
         fail(f"ODBC で取得できませんでした: {exc}")
     return _loaded(table, "ODBC")
 
 
+def _demo_table(body: dict) -> tuple[pd.DataFrame, str]:
+    n = int(body.get("wafers", 150))
+    if not MIN_DEMO_WAFERS <= n <= MAX_DEMO_WAFERS:
+        fail(f"模擬データの Wafer 数は {MIN_DEMO_WAFERS}〜{MAX_DEMO_WAFERS} にしてください。")
+    scenario, shared = str(body.get("scenario", "production")), float(body.get("shared_ratio", 0.5))
+    try:
+        table = demo_data.generate_scenario(scenario, n, seed=int(body.get("seed", 0)), shared_ratio=shared)
+    except ValueError as exc:
+        fail(str(exc))
+    detail = f"、共通の傾向 {shared:.0%}" if scenario == "production" else ""
+    return table, f"模擬データ（{n} 枚{detail}）"
+
+
 @app.post("/api/load/demo")
 def load_demo(body: dict):
-    n = int(body.get("wafers", 60))
-    if not 3 <= n <= 500:
-        fail("模擬データの Wafer 数は 3〜500 にしてください。")
-    table = io_loader.normalize_table(demo_data.generate(n, seed=int(body.get("seed", 0))))
-    return _loaded(table, f"模擬データ（{n}枚）")
+    table, source = _demo_table(body)
+    return _loaded(io_loader.normalize_table(table), source)
+
+
+@app.post("/api/demo_excel")
+def demo_excel(body: dict):
+    """入力の形を確かめるための Excel を保存する（模擬データ）。"""
+    table, _ = _demo_table(body)
+    folder = RESULTS_DIR.parent / "samples"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"sample_overlay_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
+    table.to_excel(path, index=False)
+    return ok({"saved_to": str(path)})
 
 
 # ---------- 2. 前処理 ----------
@@ -163,12 +191,14 @@ def run_preprocess(body: dict):
 
 
 def _layout(ds: WaferDataset) -> dict:
-    return {"shot_xy": ds.shot_xy, "mark_uv": ds.mark_uv, "shot_no": ds.shot_no}
+    return {"shot_xy": ds.shot_xy, "mark_uv": ds.mark_uv, "shot_no": ds.shot_no, "tiles": mark_tiles(ds.shot_xy, ds.mark_uv)}
 
 
 @app.get("/api/wafer_map")
 def wafer_map(wafer: str):
     ds = require_dataset()
+    if wafer in (MEAN_MAP, STD_MAP):
+        return _aggregate_map(ds, wafer)
     hits = np.nonzero(ds.wafers["Wafer"].to_numpy() == wafer)[0]
     if len(hits) == 0:
         fail(f"Wafer が見つかりません: {wafer}")
@@ -177,7 +207,20 @@ def wafer_map(wafer: str):
     vals = ds.values[w].reshape(-1, 2)
     outliers = ds.outliers[ds.outliers["Wafer"] == wafer]
     return ok({"wafer": wafer, "x": xy[:, 0], "y": xy[:, 1], "dx": vals[:, 0], "dy": vals[:, 1],
-               "direction": np.repeat(ds.direction[w], ds.mark_uv.shape[0]), "outliers": outliers})
+               "direction": np.repeat(ds.direction[w], ds.mark_uv.shape[0]), "outliers": outliers,
+               "tiles": mark_tiles(ds.shot_xy, ds.mark_uv)})
+
+
+def _aggregate_map(ds: WaferDataset, kind: str):
+    """全 Wafer の平均（共通の面内傾向）か標準偏差（Wafer ごとのばらつき）。"""
+    count = ds.valid.sum(axis=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)       # 一度も計測のない位置は NaN のまま表示しない
+        values = np.nanmean(ds.values, axis=0) if kind == MEAN_MAP else np.nanstd(ds.values, axis=0)
+    values = np.where(count > 0, values, np.nan).reshape(-1, 2)
+    xy = ds.mark_xy.reshape(-1, 2)
+    return ok({"wafer": kind, "x": xy[:, 0], "y": xy[:, 1], "dx": values[:, 0], "dy": values[:, 1],
+               "direction": None, "outliers": [], "tiles": mark_tiles(ds.shot_xy, ds.mark_uv)})
 
 
 # ---------- 3. 分割 ----------
@@ -220,17 +263,22 @@ def _on_progress(event: dict):
         kind = event["type"]
         if kind == "start":
             p.update(n_conditions=event["n_conditions"], split=event["split"], normalizer=event["normalizer"])
-        elif kind == "condition_start":
+            return
+        if kind == "condition_start":
             p["current"] = event["key"]
             p["order"].append(event["key"])
-            p["conditions"][event["key"]] = {"label": event["label"], "status": "running",
-                                             "parameters": event["parameters"], "history": [], "metrics": None}
-        elif kind == "epoch":
-            rec = {k: v for k, v in event.items() if k not in ("type", "key")}
-            p["conditions"][event["key"]]["history"].append(rec)
+            p["conditions"][event["key"]] = {
+                "label": event["label"], "status": "running", "kind": event["kind"], "parameters": event["parameters"],
+                "max_epochs": event.get("max_epochs"), "pretrain_epochs": event.get("pretrain_epochs", 0),
+                "history": [], "done": 0, "total": 0, "convergence": None, "seconds": None}
+            return
+        condition = p["conditions"][event["key"]]
+        if kind == "epoch":
+            condition["history"].append({k: v for k, v in event.items() if k not in ("type", "key")})
+        elif kind == "gpr_progress":
+            condition.update(done=event["done"], total=event["total"])
         elif kind == "condition_end":
-            c = p["conditions"][event["key"]]
-            c.update(status="done", metrics=event["metrics"], best_epoch=event["best_epoch"])
+            condition.update(status="done", convergence=event["convergence"], seconds=event["seconds"])
 
 
 def _train_worker(ds: WaferDataset, settings: ExperimentSettings):
@@ -253,9 +301,14 @@ def _train_worker(ds: WaferDataset, settings: ExperimentSettings):
 
 
 @app.get("/api/progress")
-def progress():
+def progress(have: str = ""):
+    """have は、画面がすでに全部の履歴を持っている終了済みの条件（カンマ区切り）。長い学習で通信が重くならないよう省く。"""
+    known = set(have.split(",")) if have else set()
     with STATE.lock:
-        snapshot = json.loads(json.dumps(jsonable(STATE.progress)))
+        light = {**STATE.progress, "conditions": {
+            k: {**c, "history": None} if k in known and c["status"] == "done" else c
+            for k, c in STATE.progress["conditions"].items()}}
+        snapshot = jsonable(light)
     if snapshot["started_at"]:
         end = snapshot["finished_at"] or time.time()
         snapshot["elapsed_seconds"] = round(end - snapshot["started_at"], 1)
@@ -275,32 +328,62 @@ def require_result() -> experiment.ExperimentResult:
     return STATE.result
 
 
+def _gpr_summary(r: experiment.ExperimentResult) -> pd.DataFrame:
+    """ガウス過程回帰の超パラメータの中央値（手法・隠す割合・軸ごと）。"""
+    if r.gpr_fits.empty:
+        return pd.DataFrame()
+    values = [c for c in r.gpr_fits.columns if c.endswith(("_nm", "_mm")) or c == "n_points"]
+    groups = r.gpr_fits.groupby(["condition", "hidden_ratio", "axis"])
+    table = groups[values].median().join(groups[["converged", "at_bound"]].mean())
+    return table.reset_index()
+
+
 @app.get("/api/results")
 def results():
     r = require_result()
-    histories = {c["key"]: c["history"] for c in r.conditions}
-    return ok({"summary": r.summary, "per_wafer": r.per_wafer, "split": r.split, "normalizer": r.normalizer,
-               "histories": histories, "test_wafers": r.split["test"], "settings": r.settings,
-               "saved_to": STATE.progress.get("saved_to")})
+    runs = [{k: v for k, v in c.items() if k != "history"} for c in r.conditions]
+    return ok({"summary": r.summary, "per_wafer": r.per_wafer, "by_radius": r.by_radius, "sweep": r.sweep,
+               "gpr_summary": _gpr_summary(r), "runs": runs, "split": {k: len(v) for k, v in r.split.items()},
+               "test_wafers": r.split["test"], "settings": r.settings, "saved_to": STATE.progress.get("saved_to")})
 
 
-@app.get("/api/result_map")
-def result_map(condition: str, wafer: str):
+@app.get("/api/compare_maps")
+def compare_maps(wafer: str, mask_mode: str):
+    """1枚のテスト Wafer について、実測と全手法の推定値（同じ隠し方）。"""
     r = require_result()
     ds = STATE.result_dataset
-    if condition not in r.maps:
-        fail(f"条件が見つかりません: {condition}")
     if wafer not in r.split["test"]:
         fail(f"テスト Wafer ではありません: {wafer}")
+    rows = r.summary[r.summary["mask_mode"] == mask_mode]
+    if rows.empty:
+        fail(f"この隠し方の結果はありません: {mask_mode}")
     w_test = r.split["test"].index(wafer)
     w_all = int(np.nonzero(ds.wafers["Wafer"].to_numpy() == wafer)[0][0])
-    m = r.maps[condition]
+    hidden = r.maps[rows["condition"].iat[0]]["hidden"][w_test].reshape(-1, 2).any(axis=1)
+    return ok({**_map_base(ds), "true": ds.values[w_all].reshape(-1, 2).T, "hidden": hidden,
+               "methods": [{"key": k, "pred": r.maps[k]["pred"][w_test].reshape(-1, 2).T} for k in rows["condition"]]})
+
+
+@app.get("/api/rms_maps")
+def rms_maps(mask_mode: str):
+    """テスト Wafer 全体での、位置ごとの誤差の RMS（どこで外しやすいか）。"""
+    r = require_result()
+    ds = STATE.result_dataset
+    shot_index = {int(no): i for i, no in enumerate(ds.shot_no)}
+    methods = []
+    for key in r.summary.loc[r.summary["mask_mode"] == mask_mode, "condition"]:
+        p = r.points[r.points["condition"] == key]
+        rms = np.sqrt(p.assign(sq=p["error_nm"] ** 2).groupby(["axis", "shotNo", "markIndex"])["sq"].mean())
+        grid = np.full((2, len(ds.shot_no), len(ds.mark_uv)), np.nan)
+        for (axis, shot, mark), value in rms.items():
+            grid["XY".index(axis), shot_index[int(shot)], mark - 1] = value
+        methods.append({"key": key, "rms": grid.reshape(2, -1)})
+    return ok({**_map_base(ds), "methods": methods})
+
+
+def _map_base(ds: WaferDataset) -> dict:
     xy = ds.mark_xy.reshape(-1, 2)
-    truth = ds.values[w_all].reshape(-1, 2)
-    pred = m["pred"][w_test].reshape(-1, 2)
-    hidden = m["hidden"][w_test].reshape(-1, 2).any(axis=1)
-    return ok({"x": xy[:, 0], "y": xy[:, 1], "true_dx": truth[:, 0], "true_dy": truth[:, 1],
-               "pred_dx": pred[:, 0], "pred_dy": pred[:, 1], "hidden": hidden})
+    return {"x": xy[:, 0], "y": xy[:, 1], "tiles": mark_tiles(ds.shot_xy, ds.mark_uv)}
 
 
 @app.post("/api/export")
@@ -310,19 +393,22 @@ def export():
     return ok({"saved_to": str(path)})
 
 
-@app.get("/api/download")
-def download():
-    saved = STATE.progress.get("saved_to")
-    if not saved:
-        fail("保存済みの結果がありません。")
-    return FileResponse(Path(saved) / "results.xlsx", filename="results.xlsx")
+@app.post("/api/open_folder")
+def open_folder():
+    """結果を保存したフォルダを、エクスプローラー（Mac は Finder）で開く。"""
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    command = {"win32": "explorer", "darwin": "open"}.get(sys.platform, "xdg-open")
+    subprocess.Popen([command, str(RESULTS_DIR)])
+    return ok({"opened": str(RESULTS_DIR)})
 
 
 def save_results(result: experiment.ExperimentResult, ds: WaferDataset) -> Path:
     """結果を results/<日時>/ に保存（Excel・JSON）。"""
     folder = RESULTS_DIR / datetime.now().strftime("%Y%m%d_%H%M%S")
     folder.mkdir(parents=True, exist_ok=True)
-    history_rows = [{"condition": c["key"], "label": c["label"], **h} for c in result.conditions for h in c["history"]]
+    history_rows = [{"run": c["key"], "label": c["label"], **h} for c in result.conditions for h in c["history"]]
+    run_rows = [{"run": c["key"], "label": c["label"], "parameters": c["parameters"], "train_seconds": c["train_seconds"],
+                 **c["convergence"]} for c in result.conditions]
     settings_rows = [{"key": k, "value": json.dumps(v, ensure_ascii=False)} for k, v in result.settings.items()]
     log_rows = [{"key": k, "value": json.dumps(jsonable(v), ensure_ascii=False)} for k, v in ds.log.items()]
     points = result.points
@@ -332,6 +418,10 @@ def save_results(result: experiment.ExperimentResult, ds: WaferDataset) -> Path:
     with pd.ExcelWriter(folder / "results.xlsx") as writer:
         result.summary.to_excel(writer, sheet_name="評価サマリ", index=False)
         result.per_wafer.to_excel(writer, sheet_name="Wafer別RMSE", index=False)
+        result.sweep.to_excel(writer, sheet_name="計測Shot数と誤差", index=False)
+        result.by_radius.to_excel(writer, sheet_name="半径ごとの誤差", index=False)
+        result.gpr_fits.to_excel(writer, sheet_name="GPRの当てはめ", index=False)
+        pd.DataFrame(run_rows).to_excel(writer, sheet_name="収束の判定", index=False)
         pd.DataFrame(history_rows).to_excel(writer, sheet_name="学習履歴", index=False)
         points.to_excel(writer, sheet_name="テスト点の予測", index=False)
         pd.DataFrame(split_rows).to_excel(writer, sheet_name="データ分割", index=False)

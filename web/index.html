@@ -3,45 +3,71 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Overlay 面内推定 評価（Point Transformer / U-Net）</title>
+<title>重ね合わせ 面内推定の比較</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body class="viz-root">
 <header class="app-header">
-  <h1>Overlay 面内推定 評価 <span class="sub">自己教師あり学習：Point Transformer と U-Net の比較</span></h1>
-  <div id="status-chip" class="chip">待機中</div>
+  <h1>重ね合わせ 面内推定の比較 <span class="sub">加法ガウス過程回帰（基準）と U-Net・MAE・PointMAE</span></h1>
+  <div id="status-chip" class="chip" role="status">待機中</div>
 </header>
 
-<nav class="steps" id="steps">
+<nav class="steps" id="steps" aria-label="手順">
   <button data-tab="load" class="active">1. データ読込</button>
-  <button data-tab="prep">2. 前処理・異常値</button>
-  <button data-tab="setup">3. 分割・学習条件</button>
-  <button data-tab="train">4. 学習状況</button>
-  <button data-tab="result">5. 結果</button>
+  <button data-tab="prep">2. 前処理・面内傾向</button>
+  <button data-tab="setup">3. 比較の条件</button>
+  <button data-tab="train">4. 学習の収束</button>
+  <button data-tab="result">5. 結果の比較</button>
 </nav>
 
 <main>
   <!-- 1. データ読込 -->
   <section id="tab-load" class="tab active">
-    <div class="grid2">
-      <div class="card">
-        <h2>Excel から読み込む</h2>
-        <p class="hint">標準項目（Wafer, DateTime, shotNo, Direction, Xmm, Ymm, markNo, markXmm, markYmm, measX, measY, StsX, StsY）を含むシート1枚目を読みます。</p>
-        <input type="file" id="excel-file" accept=".xlsx,.xlsm,.xls">
-        <button id="btn-load-excel" class="primary">読み込む</button>
+    <div class="card">
+      <h2>データの入力元</h2>
+      <div class="segments" id="source-kind" role="radiogroup" aria-label="データの入力元">
+        <label><input type="radio" name="source" value="demo" checked> 模擬データ</label>
+        <label><input type="radio" name="source" value="excel"> Excel ファイル</label>
+        <label><input type="radio" name="source" value="odbc"> ODBC（SQL）</label>
       </div>
-      <div class="card">
-        <h2>ODBC（SQL）で取得する</h2>
-        <p class="hint">接続文字列は環境変数 <code>OVL_ODBC_CONN</code> に設定してください（画面には入力しません）。</p>
-        <textarea id="sql" rows="5" placeholder="SELECT Wafer, DateTime, shotNo, Direction, Xmm, Ymm, markNo, markXmm, markYmm, measX, measY, StsX, StsY FROM ..."></textarea>
-        <button id="btn-load-odbc" class="primary">実行して取得</button>
+
+      <div id="source-demo" class="source-panel">
+        <div class="form-row">
+          <label>条件 <select id="demo-scenario"></select></label>
+          <label>Wafer 数 <input type="number" id="demo-wafers" value="150" min="3" max="500"></label>
+          <label>Wafer 間で共通する傾向の割合 <input type="number" id="demo-shared" value="0.5" min="0" max="1" step="0.1"></label>
+          <label>乱数の種 <input type="number" id="demo-seed" value="0"></label>
+        </div>
+        <p class="hint">乱数で作ったデータで、実データではありません。共通する傾向の割合は、装置や工程に由来して多くの Wafer に繰り返し現れる面内傾向の比率です。高いほど、ほかの Wafer から学ぶ手法（U-Net・MAE・PointMAE）に有利になります。</p>
+        <button id="btn-load-demo" class="primary">模擬データを作る</button>
+        <button id="btn-demo-excel">同じ内容を Excel に保存</button>
       </div>
-      <div class="card">
-        <h2>模擬データで試す</h2>
-        <p class="hint">乱数で作った模擬データ（実データではありません）。動作確認用です。</p>
-        <label>Wafer 数 <input type="number" id="demo-wafers" value="60" min="3" max="500"></label>
-        <button id="btn-load-demo">模擬データを作る</button>
+
+      <div id="source-excel" class="source-panel" hidden>
+        <div class="form-row">
+          <label>ファイル（.xlsx・.xlsm） <input type="file" id="excel-file" accept=".xlsx,.xlsm"></label>
+          <label>シート名（空欄なら1枚目） <input type="text" id="excel-sheet"></label>
+        </div>
+        <button id="btn-load-excel" class="primary">Excel を読み込む</button>
       </div>
+
+      <div id="source-odbc" class="source-panel" hidden>
+        <div class="form-row">
+          <label>接続先 <select id="odbc-dsn"></select></label>
+        </div>
+        <p class="hint" id="odbc-note"></p>
+        <label for="sql">SQL</label>
+        <textarea id="sql" rows="6" spellcheck="false">SELECT Wafer, DateTime, shotNo, Direction, Xmm, Ymm,
+       markNo, markXmm, markYmm, measX, measY, StsX, StsY
+FROM </textarea>
+        <button id="btn-load-odbc" class="primary">SQL を実行して読み込む</button>
+      </div>
+
+      <details class="note">
+        <summary>必要な項目（列）</summary>
+        <p>Wafer, DateTime, shotNo, Direction, Xmm, Ymm, markNo, markXmm, markYmm, measX, measY, StsX, StsY（Radius・Lot は任意）。大文字・小文字を区別します。座標は mm、計測値は nm です。SQL では <code>列名 AS measX</code> のように名前をそろえられます。</p>
+        <p>隠した点の実測と比べて評価するので、<strong>1 Wafer あたりの計測点が多いデータ</strong>（全 Shot 計測など）が必要です。</p>
+      </details>
     </div>
     <div class="card" id="load-result" hidden>
       <h2>読み込み結果</h2>
@@ -54,177 +80,205 @@
   <section id="tab-prep" class="tab">
     <div class="card">
       <h2>前処理の設定</h2>
-      <p class="hint">Sts≠0 は未計測、解析座標で r ≥ 150 mm は除外、重複行は X・Y 別に平均します（固定）。下は異常値の判定です。</p>
+      <p class="hint">Sts が 0 以外の点は未計測として扱い、Wafer 中心から 150 mm 以上の点は除き、重複した行は X・Y 別に平均します（固定）。下は異常値の判定です。</p>
       <div class="form-row">
         <label>異常値の判定
           <select id="outlier-method">
-            <option value="neighbor_median">近傍Shotの同じMarkとの差（頑健z）</option>
-            <option value="raw_mad">Wafer内の値そのもの（頑健z）</option>
+            <option value="neighbor_median">近くの Shot の同じ Mark との差</option>
+            <option value="raw_mad">Wafer 内の値そのもの</option>
             <option value="none">判定しない</option>
           </select>
         </label>
-        <label>しきい値 |z| &gt; <input type="number" id="outlier-z" value="4" step="0.5" min="0.5"></label>
-        <label>絶対値の上限 nm（0=なし） <input type="number" id="abs-limit" value="0" step="1" min="0"></label>
-        <label>有効点の割合がこれ未満のWaferを除外 <input type="number" id="min-valid" value="0.5" step="0.05" min="0" max="1"></label>
-        <button id="btn-preprocess" class="primary">前処理を実行</button>
+        <label>しきい値（ばらつきの何倍か） <input type="number" id="outlier-z" value="4" step="0.5" min="0.5"></label>
+        <label>絶対値の上限 nm（0 = なし） <input type="number" id="abs-limit" value="0" step="1" min="0"></label>
+        <label>有効点がこの割合未満の Wafer を除く <input type="number" id="min-valid" value="0.5" step="0.05" min="0" max="1"></label>
       </div>
+      <button id="btn-preprocess" class="primary">前処理を実行</button>
     </div>
     <div id="prep-result" hidden>
       <div class="card"><h2>前処理の記録</h2><div id="prep-log" class="kpis"></div></div>
-      <div class="grid2">
-        <div class="card">
-          <h2>Wafer Map（前処理後）</h2>
-          <div class="form-row">
-            <label>Wafer <select id="prep-wafer"></select></label>
-            <label>表示 <select id="prep-view">
-              <option value="vector">ベクトル</option><option value="dx">X 計測値</option><option value="dy">Y 計測値</option>
-            </select></label>
-          </div>
-          <canvas id="prep-map" class="map"></canvas>
-          <p class="hint">× 印 = 異常値として除外した点。色は 0 nm を灰色とする青〜赤。</p>
+      <div class="card">
+        <h2>面内傾向</h2>
+        <div class="form-row">
+          <label>Wafer <select id="prep-wafer"></select></label>
         </div>
-        <div class="card">
-          <h2>Wafer ごとの集計</h2>
-          <div class="table-wrap tall"><table id="prep-summary"></table></div>
+        <div class="grid3">
+          <div><h3>ベクトル</h3><canvas id="prep-map-vector" class="map"></canvas></div>
+          <div><h3>X 計測値</h3><canvas id="prep-map-dx" class="map"></canvas></div>
+          <div><h3>Y 計測値</h3><canvas id="prep-map-dy" class="map"></canvas></div>
         </div>
+        <p class="hint">× は異常値として除いた点。「全 Wafer の平均」は共通の面内傾向、「全 Wafer の標準偏差」は Wafer ごとに変わりやすい場所を表します。</p>
       </div>
       <div class="card">
-        <h2>除外した異常値 <span id="outlier-count" class="muted"></span></h2>
+        <h2>Wafer ごとの集計</h2>
+        <div class="table-wrap"><table id="prep-summary"></table></div>
+      </div>
+      <div class="card">
+        <h2>除いた異常値 <span id="outlier-count" class="muted"></span></h2>
         <div class="table-wrap"><table id="prep-outliers"></table></div>
       </div>
     </div>
   </section>
 
-  <!-- 3. 分割と条件 -->
+  <!-- 3. 条件 -->
   <section id="tab-setup" class="tab">
     <div class="grid2">
       <div class="card">
-        <h2>データ分割</h2>
+        <h2>比べる手法</h2>
+        <fieldset><legend>ガウス過程回帰（学習なし。Wafer ごとに当てはめ）</legend><div id="opt-gpr" class="checks"></div></fieldset>
+        <fieldset><legend>自己教師あり学習のモデル</legend><div id="opt-model" class="checks"></div></fieldset>
+        <fieldset><legend>学習の進め方</legend><div id="opt-regime" class="checks"></div></fieldset>
+        <fieldset><legend>計測しない点の決め方</legend><div id="opt-mask" class="checks"></div></fieldset>
+        <details>
+          <summary>入力の作り方を変える</summary>
+          <fieldset><legend>入力パターン</legend><div id="opt-rep" class="checks"></div></fieldset>
+          <fieldset><legend>スキャン方向</legend>
+            <div class="checks">
+              <label><input type="checkbox" id="scan-on" checked> 入力に使う</label>
+              <label><input type="checkbox" id="scan-off"> 使わない</label>
+            </div>
+          </fieldset>
+        </details>
+        <p id="cond-count" class="muted"></p>
+      </div>
+      <div class="card">
+        <h2>データの分け方</h2>
         <div class="form-row">
-          <label>分割の単位
+          <label>分ける単位
             <select id="split-unit">
               <option value="wafer">Wafer ごとにランダム</option>
-              <option value="lot">Lot ごとにランダム（同じLotは同じ区分）</option>
-              <option value="time">時系列（古い順に 学習→検証→テスト）</option>
+              <option value="lot">Lot ごとにランダム</option>
+              <option value="time">日時の順（古い順に 学習→検証→テスト）</option>
             </select>
           </label>
           <label>学習の割合 <input type="number" id="train-ratio" value="0.7" step="0.05" min="0.1" max="0.9"></label>
           <label>検証の割合 <input type="number" id="val-ratio" value="0.15" step="0.05" min="0" max="0.5"></label>
           <label>乱数の種 <input type="number" id="split-seed" value="0"></label>
-          <button id="btn-split">分割を確認</button>
         </div>
+        <button id="btn-split">枚数を確かめる</button>
         <div id="split-counts" class="kpis"></div>
-        <p class="hint">残りがテスト。検証は学習の打ち切り（早期終了）に、テストは最終評価だけに使います。</p>
-      </div>
-      <div class="card">
-        <h2>比べる条件（すべての組み合わせを順に学習）</h2>
-        <fieldset><legend>入力パターン</legend><div id="opt-rep" class="checks"></div></fieldset>
-        <fieldset><legend>モデル</legend><div id="opt-model" class="checks"></div></fieldset>
-        <fieldset><legend>自己教師あり学習の課題（隠し方）</legend><div id="opt-mask" class="checks"></div></fieldset>
-        <fieldset><legend>スキャン方向のチャネル</legend>
-          <div class="checks">
-            <label><input type="checkbox" id="scan-off" checked> なし</label>
-            <label><input type="checkbox" id="scan-on"> あり（Direction 1→+1, 2→−1）</label>
-          </div>
-        </fieldset>
-        <div id="cond-count" class="muted"></div>
+        <p class="hint">残りがテストです。検証は学習の打ち切りに、テストは最後の評価だけに使います。実際のラインに近い評価には「Lot ごと」か「日時の順」が向きます。</p>
       </div>
     </div>
     <div class="card">
-      <h2>学習の設定</h2>
-      <div class="form-row wrap">
-        <label>隠す割合 <input type="number" id="mask-ratio" value="0.3" step="0.05" min="0.05" max="0.9"></label>
-        <label>最大エポック <input type="number" id="epochs" value="200" min="1"></label>
-        <label>早期終了（改善なしのエポック数） <input type="number" id="patience" value="30" min="1"></label>
-        <label>バッチサイズ <input type="number" id="batch" value="8" min="1"></label>
-        <label>学習率 <input type="number" id="lr" value="0.001" step="0.0001" min="0.00001"></label>
-        <label>重み減衰 <input type="number" id="wd" value="0.0001" step="0.0001" min="0"></label>
-        <label>PT 隠れ次元 <input type="number" id="hidden" value="64" min="8" step="8"></label>
-        <label>PT ブロック数 <input type="number" id="pt-blocks" value="4" min="1"></label>
-        <label>PT 近傍点数 K <input type="number" id="pt-k" value="16" min="2"></label>
-        <label>U-Net 1段目のチャネル <input type="number" id="unet-ch" value="32" min="8" step="8"></label>
-        <label>U-Net 段数 <input type="number" id="unet-depth" value="2" min="1" max="4"></label>
-        <label>テストの隠し方の数 <input type="number" id="eval-repeats" value="5" min="1"></label>
-        <label>乱数の種 <input type="number" id="train-seed" value="0"></label>
+      <div class="row-between">
+        <h2>ハイパーパラメータ</h2>
+        <div class="form-row tight">
+          <button id="preset-quick">短時間の設定にする</button>
+          <button id="preset-standard">標準の設定にする</button>
+        </div>
       </div>
-      <button id="btn-train" class="primary big">学習と評価を開始</button>
+      <div id="param-groups"></div>
+      <button id="btn-train" class="primary big">学習と比較を始める</button>
     </div>
   </section>
 
-  <!-- 4. 学習状況 -->
+  <!-- 4. 学習の収束 -->
   <section id="tab-train" class="tab">
     <div class="card">
       <div class="row-between">
         <h2>全体の進み具合</h2>
-        <button id="btn-stop" class="danger">中止</button>
+        <button id="btn-stop" class="danger">学習を中止</button>
       </div>
       <div class="progress"><div id="progress-all"></div></div>
       <div id="progress-text" class="muted"></div>
     </div>
     <div class="card">
-      <h2>条件ごとの状況 <span class="muted">（行を選ぶと下のグラフに表示）</span></h2>
-      <div class="table-wrap"><table id="cond-table"></table></div>
-      <div id="train-cond-label" class="muted" style="margin-top:8px"></div>
+      <h2>手法ごとの状況と収束の判定</h2>
+      <p class="hint">行を選ぶと、下のグラフに表示します。</p>
+      <div class="table-wrap tall"><table id="cond-table"></table></div>
     </div>
-    <div class="grid2">
-      <div class="card">
-        <h2>損失（隠した点の平均二乗誤差、正規化単位）</h2>
-        <canvas id="chart-loss" class="chart"></canvas>
-        <p class="hint">学習損失は毎回ランダムに隠した点、検証損失は固定した隠し方で計算。学習だけ下がり検証が上がれば過学習。</p>
+    <div class="card">
+      <h2>選んだ手法 <span id="train-cond-label" class="muted"></span></h2>
+      <p id="train-cond-note"></p>
+      <div class="grid2 plain">
+        <div>
+          <h3>損失（隠した点の二乗誤差。正規化した値）</h3>
+          <canvas id="chart-loss" class="chart"></canvas>
+          <p class="hint">学習の損失だけが下がり、検証の損失が上がるときは過学習です。</p>
+        </div>
+        <div>
+          <h3>検証 Wafer の RMSE（nm）</h3>
+          <canvas id="chart-val" class="chart"></canvas>
+          <p class="hint">点線は最良のエポックで、このときの重みで評価します。</p>
+        </div>
+        <div><h3>学習率</h3><canvas id="chart-lr" class="chart small"></canvas></div>
+        <div><h3>勾配の大きさ</h3><canvas id="chart-grad" class="chart small"></canvas></div>
       </div>
-      <div class="card">
-        <h2>検証 RMSE（nm）</h2>
-        <canvas id="chart-val" class="chart"></canvas>
-        <p class="hint">縦線 = 最良エポック（このときの重みでテストを評価）。</p>
-      </div>
-      <div class="card">
-        <h2>学習率</h2>
-        <canvas id="chart-lr" class="chart small"></canvas>
-      </div>
-      <div class="card">
-        <h2>勾配ノルム（クリップ前）</h2>
-        <canvas id="chart-grad" class="chart small"></canvas>
-      </div>
+      <p class="hint">縦の実線は、事前学習から回帰の学習へ切り替わったところです。</p>
+    </div>
+    <div class="card">
+      <h2>全手法の検証 RMSE の推移（X・Y の平均、nm）</h2>
+      <canvas id="chart-all" class="chart tallchart"></canvas>
     </div>
   </section>
 
   <!-- 5. 結果 -->
   <section id="tab-result" class="tab">
-    <div class="card">
-      <div class="row-between">
-        <h2>テスト Wafer の隠した点での誤差</h2>
-        <div><button id="btn-export">Excel に保存</button> <a id="link-download" href="/api/download">ダウンロード</a></div>
+    <div id="result-empty" class="card"><p>まだ結果がありません。「3. 比較の条件」で学習と比較を始めてください。</p></div>
+    <div id="result-body" hidden>
+      <div class="card">
+        <div class="row-between">
+          <h2>比較のまとめ</h2>
+          <div class="form-row tight">
+            <label class="inline">計測しない点の決め方 <select id="result-mask"></select></label>
+            <button id="btn-export">Excel に保存</button>
+            <button id="btn-open-folder">保存先を開く</button>
+          </div>
+        </div>
+        <div id="result-kpis" class="kpis"></div>
+        <p id="saved-to" class="hint"></p>
+        <h3>計測しなかった点の推定誤差 RMSE（X・Y の平均、nm。短いほど良い）</h3>
+        <canvas id="chart-rmse" class="chart"></canvas>
+        <div class="table-wrap tall"><table id="result-table"></table></div>
+        <p class="hint">「基準との差」は、同じテスト Wafer・同じ計測点での比較です。判定は Wafer ごとの差の Wilcoxon 検定（5%）、範囲は平均の差の 95% 信頼区間です。</p>
       </div>
-      <div id="saved-to" class="muted"></div>
-      <canvas id="chart-rmse" class="chart tallchart"></canvas>
-      <div class="table-wrap"><table id="result-table"></table></div>
-      <p class="hint">参考：LUCAS 加法 GPR は学習なしで、見えている点に Wafer ごとに当てはめた従来法（Mark 番号と Scan 方向を考慮）。同じ隠し方で評価しています。</p>
-    </div>
-    <div class="card">
-      <h2>Wafer ごとの RMSE のばらつき（X・Y の平均）</h2>
-      <canvas id="chart-box" class="chart tallchart"></canvas>
-    </div>
-    <div class="card">
-      <h2>Wafer Map（テスト Wafer、最初の隠し方）</h2>
-      <div class="form-row">
-        <label>条件 <select id="map-cond"></select></label>
-        <label>Wafer <select id="map-wafer"></select></label>
-        <label>表示 <select id="map-view">
-          <option value="vector">ベクトル</option><option value="dx">X</option><option value="dy">Y</option>
-        </select></label>
+      <div class="grid2">
+        <div class="card">
+          <h2>計測する Shot の数と誤差</h2>
+          <canvas id="chart-sweep" class="chart tallchart"></canvas>
+          <p class="hint">計測を減らしたときに、どの手法が崩れにくいかを見ます。</p>
+        </div>
+        <div class="card">
+          <h2>Wafer 中心からの距離と誤差</h2>
+          <canvas id="chart-radius" class="chart tallchart"></canvas>
+          <p class="hint">外周（125 mm 以上）は傾向が急に変わるため、誤差が大きくなりやすい場所です。</p>
+        </div>
       </div>
-      <div class="grid3">
-        <div><h3>実測</h3><canvas id="map-true" class="map"></canvas></div>
-        <div><h3>推定</h3><canvas id="map-pred" class="map"></canvas></div>
-        <div><h3>誤差（推定−実測、隠した点のみ）</h3><canvas id="map-err" class="map"></canvas></div>
+      <div class="card">
+        <h2>面内傾向の比較</h2>
+        <div class="form-row">
+          <label>表示
+            <select id="map-what">
+              <option value="pred">推定値</option>
+              <option value="error">誤差（推定 − 実測）</option>
+              <option value="rms">位置ごとの誤差（全テスト Wafer の RMS）</option>
+            </select>
+          </label>
+          <label>テスト Wafer <select id="map-wafer"></select></label>
+          <label>成分 <select id="map-view">
+            <option value="dx">X</option><option value="dy">Y</option><option value="vector">ベクトル</option>
+          </select></label>
+        </div>
+        <div id="map-grid" class="map-grid"></div>
+        <p class="hint" id="map-note"></p>
       </div>
-      <p class="hint">隠した（評価に使った）点は、ベクトル表示では ○、色の表示では □。ベクトルの長さは3枚で同じ倍率。色の表示では、誤差の図だけ誤差の大きさに合わせた色範囲です。</p>
+      <div class="card">
+        <h2>Wafer ごとの RMSE のばらつき（X・Y の平均）</h2>
+        <canvas id="chart-box" class="chart"></canvas>
+      </div>
+      <div class="card">
+        <h2>ガウス過程回帰の推定したハイパーパラメータ（中央値）</h2>
+        <div class="table-wrap"><table id="gpr-table"></table></div>
+        <p class="hint">τ は質的変数のずれの大きさです。「Scan×Mark」の τ が大きければ、交互作用があると判断されています。</p>
+      </div>
     </div>
   </section>
 </main>
 <div id="tooltip" class="tooltip" hidden></div>
-<div id="toast" class="toast" hidden></div>
+<div id="toast" class="toast" role="alert" hidden></div>
 <script src="charts.js"></script>
+<script src="params.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

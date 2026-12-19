@@ -5,21 +5,28 @@ import pandas as pd
 import pytest
 import torch
 
-from ovl_ssl import demo_data, io_loader
-from ovl_ssl.config import ExperimentSettings, PreprocessSettings, SplitSettings, TrainSettings
+from ovl_ssl import demo_data, evaluation, io_loader
+from ovl_ssl.config import ExperimentSettings, GprSettings, PreprocessSettings, SplitSettings, TrainSettings
 from ovl_ssl.experiment import run_experiment
 from ovl_ssl.models import build_model
 from ovl_ssl.preprocess import neighbor_median_residual, preprocess
-from ovl_ssl.representation import Representation, make_hidden
+from ovl_ssl.representation import Representation, make_hidden, make_sampling_plan
+from ovl_ssl.shot_layout import mark_tiles
 from ovl_ssl.shot_linear import fit_shot_params, params_to_marks
 from ovl_ssl.split import split_wafers
+from ovl_ssl.training import Part, mix_wafers
 
+SMALL_MODELS = TrainSettings(hidden_dim=16, pt_blocks=1, unet_base_channels=8, mae_dim=16, mae_depth=1, mae_decoder_dim=16,
+                             mae_decoder_depth=1, pmae_dim=16, pmae_depth=1, pmae_decoder_depth=1, pmae_groups=24)
+SMALL_TRAIN = {"epochs": 2, "pretrain_epochs": 2, "hidden_dim": 16, "pt_blocks": 1, "unet_base_channels": 8, "mae_dim": 16,
+               "mae_depth": 1, "mae_decoder_dim": 16, "mae_decoder_depth": 1, "pmae_dim": 16, "pmae_depth": 1,
+               "pmae_decoder_depth": 1, "pmae_groups": 24, "eval_repeats": 2, "sweep_ratios": [0.5]}
 MARK_UV = torch.tensor([[-12.0, 15.0], [12.0, 15.0], [-12.0, -15.0], [12.0, -15.0]])
 
 
 @pytest.fixture(scope="module")
 def dataset():
-    table = io_loader.normalize_table(demo_data.generate(12, seed=1))
+    table = io_loader.normalize_table(demo_data.generate_production(12, seed=1))
     return preprocess(table, PreprocessSettings())
 
 
@@ -92,7 +99,7 @@ def test_hidden_is_subset_of_valid(mode):
 
 
 @pytest.mark.parametrize("rep_name", ["mark", "shot6", "shotch"])
-@pytest.mark.parametrize("model_name", ["point_transformer", "unet"])
+@pytest.mark.parametrize("model_name", ["point_transformer", "unet", "mae", "pointmae"])
 @pytest.mark.parametrize("use_scan", [False, True])
 def test_shapes_and_no_leak(dataset, rep_name, model_name, use_scan):
     rep = Representation(rep_name, dataset.shot_xy, dataset.mark_uv, use_scan)
@@ -105,9 +112,9 @@ def test_shapes_and_no_leak(dataset, rep_name, model_name, use_scan):
     # 隠した点の値を変えても入力が変わらない（答えが漏れない）
     tokens2 = rep.encode(vals + hidden.float() * 100, valid & ~hidden, direction)
     assert torch.allclose(tokens, tokens2)
-    model = build_model(model_name, rep.in_features, rep.out_features, rep.geometry, TrainSettings(hidden_dim=16, unet_base_channels=8))
+    model = build_model(model_name, rep.in_features, rep.out_features, rep.geometry, SMALL_MODELS)
     pred = rep.decode(model(tokens))
-    assert pred.shape == vals.shape
+    assert pred.shape == vals.shape and torch.isfinite(pred).all()
 
 
 def test_split_has_no_overlap(dataset):
@@ -130,15 +137,107 @@ def test_lot_split_keeps_lot_together():
 
 def test_run_experiment_small(dataset):
     settings = ExperimentSettings.from_dict({
-        "representations": ["shot6"], "models": ["unet"], "mask_modes": ["mark"], "scan_options": [True],
-        "split": {"train_ratio": 0.6, "val_ratio": 0.2},
-        "train": {"epochs": 2, "hidden_dim": 16, "unet_base_channels": 8, "eval_repeats": 2},
+        "models": ["unet", "mae"], "mask_modes": ["mark", "plan"], "regimes": ["pretrain", "scratch"],
+        "split": {"train_ratio": 0.6, "val_ratio": 0.2}, "train": {**SMALL_TRAIN, "n_seeds": 2},
     })
     events = []
     result = run_experiment(dataset, settings, events.append)
-    assert {"baseline_lucas_gpr|mark", "shot6|unet|mark|scan"} == set(result.summary["condition"])
-    assert any(e["type"] == "epoch" for e in events)
-    assert np.isfinite(result.summary["rmse_x_nm"]).all()
+    s = result.summary
+    assert len(s) == 2 * (3 + 2 * 2)                                  # 隠し方2 ×（GPR 3 ＋ モデル2×進め方2）
+    assert np.isfinite(s[["rmse_x_nm", "rmse_y_nm"]]).all().all()
+    assert set(s.loc[s["condition"].str.startswith("gpr_interaction|"), "verdict"]) == {"基準"}
+    assert s.loc[s["kind"] == "nn", "rmse_seed_sd_nm"].notna().all()
+    stages = {e["stage"] for e in events if e["type"] == "epoch"}
+    assert stages == {"pretrain", "regression"}
+    assert set(result.sweep["hidden_ratio"]) == {0.5, 0.7}
+    # すべての手法を同じ点で評価している
+    counts = result.points[result.points["seed"] == 0].groupby("condition").size()
+    for mode in ("mark", "plan"):
+        assert counts[[c for c in counts.index if f"|{mode}" in c]].nunique() == 1
+    assert len([e for e in events if e["type"] == "condition_end"]) == events[0]["n_conditions"]
+
+
+def test_auto_representation_is_not_trained_twice():
+    from ovl_ssl.experiment import all_conditions
+    settings = ExperimentSettings(representations=["auto", "shotch"], models=["mae", "pointmae"])
+    assert [(c.model, c.representation) for c in all_conditions(settings)] == [
+        ("mae", "shotch"), ("pointmae", "mark"), ("pointmae", "shotch")]
+
+
+@pytest.mark.parametrize("model_name", ["mae", "pointmae"])
+def test_encoder_ignores_hidden_and_padding(dataset, model_name):
+    """見えている数が違う Wafer を一緒に計算しても、1枚ずつの計算と同じ結果になる（詰め物が影響しない）。"""
+    rep = Representation("mark" if model_name == "pointmae" else "shotch", dataset.shot_xy, dataset.mark_uv, True)
+    vals = torch.tensor(np.nan_to_num(dataset.values[:2]), dtype=torch.float32)
+    valid, direction = torch.tensor(dataset.valid[:2]), torch.tensor(dataset.direction[:2], dtype=torch.float32)
+    gen = torch.Generator().manual_seed(0)
+    hidden = torch.cat([make_hidden(valid[:1], "shot", 0.3, gen), make_hidden(valid[1:], "shot", 0.9, gen)])
+    model = build_model(model_name, rep.in_features, rep.out_features, rep.geometry, SMALL_MODELS).eval()
+    with torch.no_grad():
+        together = model(rep.encode(vals, valid & ~hidden, direction))
+        alone = model(rep.encode(vals[1:], (valid & ~hidden)[1:], direction[1:]))
+        nothing = model(rep.encode(vals, torch.zeros_like(valid), direction))
+    assert torch.allclose(together[1:], alone, atol=1e-5)
+    assert torch.isfinite(nothing).all()
+
+
+def test_sampling_plan_is_shared_and_can_be_given(dataset):
+    valid = torch.tensor(dataset.valid)
+    gen = torch.Generator().manual_seed(0)
+    plan = make_sampling_plan(dataset.shot_xy, dataset.shot_no, [])
+    few, many = make_hidden(valid, "plan", 0.8, gen, plan), make_hidden(valid, "plan", 0.4, gen, plan)
+    assert not (many & ~few).any()                                     # 計測を増やすと、前の計測 Shot に追加される
+    chosen = [int(v) for v in dataset.shot_no[[3, 20, 40]]]
+    fixed = make_hidden(valid, "plan", 0.5, gen, make_sampling_plan(dataset.shot_xy, dataset.shot_no, chosen))
+    seen = (valid & ~fixed).any(dim=(0, 2, 3))
+    assert set(dataset.shot_no[seen.numpy()]) == set(chosen)
+    with pytest.raises(ValueError, match="shotNo"):
+        make_sampling_plan(dataset.shot_xy, dataset.shot_no, [9999])
+
+
+def test_mixing_keeps_constant_effects_and_masks():
+    """どの Wafer にも共通の値は、水増ししても変わらない。無効な点は無効のまま。"""
+    values = torch.full((6, 10, 4, 2), 3.0)
+    valid = torch.ones_like(values, dtype=torch.bool)
+    valid[0, 0] = False
+    pool = Part(values, valid, torch.ones(6, 10))
+    mixed = mix_wafers(pool.take(torch.arange(6)), pool, 1.0, torch.Generator().manual_seed(0))
+    assert torch.allclose(mixed.values[mixed.valid], torch.tensor(3.0))
+    assert not mixed.valid[0, 0].any()
+
+
+def test_convergence_verdicts():
+    def history(scores):
+        return [{"stage": "regression", "stage_epoch": i + 1, "val_rmse_x_nm": v, "val_rmse_y_nm": v, "val_loss": v, "train_loss": v}
+                for i, v in enumerate(scores)]
+    assert evaluation.convergence(history(np.linspace(3, 1, 100)), 20)["status"] == "未収束"
+    assert evaluation.convergence(history([3, 2, 1] + [1.2] * 30), 20)["status"] == "収束"
+    assert evaluation.convergence(history([3, 2, 1] + [0.999] * 30), 60)["status"] == "ほぼ収束"
+    assert evaluation.convergence(history([3, 2]), 20)["status"] == "未収束"
+
+
+def test_comparison_uses_paired_wafers():
+    wafers = [f"W{i}" for i in range(12)]
+    frame = pd.concat([pd.DataFrame({"condition": k, "Wafer": wafers, "rmse_x_nm": np.arange(12) + s, "rmse_y_nm": np.arange(12) + s})
+                       for k, s in (("base", 2.0), ("better", 1.5))])
+    out = evaluation.compare_with_benchmark(frame, "better", "base")
+    assert out["verdict"] == "基準より良い" and out["wafers_better"] == 12
+    assert out["diff_low_nm"] == pytest.approx(-0.5) and out["diff_high_nm"] == pytest.approx(-0.5)
+
+
+def test_mark_tiles_cover_the_shot(dataset):
+    tiles = mark_tiles(dataset.shot_xy, dataset.mark_uv)
+    xy = dataset.mark_xy.reshape(-1, 2)
+    assert ((tiles[:, 0] < xy[:, 0]) & (xy[:, 0] < tiles[:, 2]) & (tiles[:, 1] < xy[:, 1]) & (xy[:, 1] < tiles[:, 3])).all()
+    area = ((tiles[:, 2] - tiles[:, 0]) * (tiles[:, 3] - tiles[:, 1])).reshape(len(dataset.shot_xy), -1).sum(axis=1)
+    assert np.allclose(area, 26.0 * 33.0)
+
+
+@pytest.mark.parametrize("bad", [{"train": {"mae_dim": 50}}, {"train": {"sweep_ratios": [1.2]}}, {"gpr": {"variants": ["gpr_additive"]}},
+                                 {"gpr": {"kernel": "x"}}, {"train": {"pretrain_epochs": 0}}])
+def test_invalid_settings(bad):
+    with pytest.raises(ValueError):
+        ExperimentSettings.from_dict(bad).validate()
 
 
 def test_gpr_baseline_uses_scan_and_mark_effects():
@@ -156,6 +255,24 @@ def test_gpr_baseline_uses_scan_and_mark_effects():
     values = effect + rng.normal(0, 0.1, size=(1, n_s, 4, 2))
     hidden = np.zeros_like(values, dtype=bool)
     hidden[0, ::3] = True
-    pred = gpr_baseline.predict_wafers(values, hidden, mark_xy, direction)
+    pred, records = gpr_baseline.predict_wafers(values, hidden, mark_xy, direction)
     rmse = np.sqrt(np.mean((pred[hidden] - values[hidden]) ** 2))
-    assert rmse < 0.5
+    assert rmse < 0.5 and all(r["converged"] for r in records)
+    # Scan×Mark の交互作用があるときは、交互作用の項を入れた式だけが推定できる
+    combined = values + np.array([2.0, -2.0, -2.0, 2.0])[None, None, :, None] * direction[:, :, None, None]
+    def error(interaction):
+        p, _ = gpr_baseline.predict_wafers(combined, hidden, mark_xy, direction, interaction=interaction)
+        return np.sqrt(np.mean((p[hidden] - combined[hidden]) ** 2))
+    assert error(True) < 0.5 and error(False) > 1.5
+
+
+@pytest.mark.parametrize("kernel", ["matern52", "matern32", "rbf"])
+def test_gpr_gradient(kernel):
+    """尤度の勾配が数値微分と一致する。"""
+    from scipy.optimize import check_grad
+    from ovl_ssl import gpr_baseline as g
+    rng = np.random.default_rng(1)
+    feats, scan, mark = rng.normal(size=(30, 3)), rng.integers(0, 2, 30), rng.integers(0, 4, 30)
+    gp = g.AdditiveGP(feats, g.categorical_terms(scan, mark, scan, mark, True), GprSettings(kernel=kernel))
+    y, p = rng.normal(size=30), np.array([0.2, 0.1, -0.5, -0.3, -0.8, -0.4])
+    assert check_grad(lambda q: gp.objective(q, y)[0], lambda q: gp.objective(q, y)[1], p) < 1e-4
