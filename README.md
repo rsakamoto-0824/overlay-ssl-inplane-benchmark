@@ -30,7 +30,7 @@ Wafer の一部の Shot だけを計測したとして残りの点を推定し�
 
 ### 実際のデータで検証する手順
 
-1. 「1. データ読込」で Excel か ODBC を選びます。**全 Shot 計測など、1 Wafer の計測点が多いデータ**が必要です（隠した点の実測と比べるため）。学習する手法には、できれば 100 枚以上の Wafer を用意します。
+1. 「1. データ読込」で Excel か ODBC を選びます。**全 Shot 計測など、1 Wafer の計測点が多いデータ**が必要です（隠した点の実測と比べるため）。学習する手法には、できるだけ多くの Wafer を用意します（模擬データでは、単独で基準を上回るのに MAE・PointMAE で 125 枚、U-Net で 500 枚が必要でした。実データの必要枚数は「データ量の評価」で確かめます）。
 2. 「2. 前処理・面内傾向」で、除外した点と面内傾向が妥当かを見ます。
 3. 「3. 比較の条件」で、データの分け方を「Lot ごと」か「日時の順」にします。**「Wafer ごとにランダム」は同じ Lot が学習とテストに分かれるため、実際より良い結果になりがちです。**
 4. まず「短時間の設定」で最後まで動くかを確かめ、次に「標準の設定」で実行します。
@@ -62,6 +62,7 @@ SQL は SELECT などの参照だけを使い、参照だけの権限のアカ�
 | 学習の損失だけが下がる（過学習） | 水増しの強さ・重み減衰を上げる、次元・チャネルを小さくする、Wafer を増やす |
 | 時間がかかりすぎる | 手法を減らす、エポック・テストの隠し方の数を減らす。PointMAE が最も重い |
 | 結果が偶然かどうか確かめたい | 「学習の繰り返し」を 3 以上にし、「種によるぶれ」と基準との差を比べる |
+| 学習 Wafer が数百枚以上ある | 事前学習・回帰のエポックか「1エポックの Wafer の上限」を増やす。模擬データの 2000 枚では、学習の回数を 3 倍にすると誤差がさらに 5〜7% 下がった |
 | 学習データを増やすと良くなるか見たい | 「学習 Wafer 数の一覧」に、例えば 35, 70, 140 と並べる（1つごとに学習が1回ずつ増える） |
 | 計測点数を変えたときを見たい | 「比べる割合の一覧」に割合を並べる |
 | 実際の計測計画で比べたい | 「計測Shotを固定」を選び、「計測する shotNo」を入れる |
@@ -103,7 +104,7 @@ Windows では `.venv\Scripts\python.exe` に読み替えます（準備のあ�
 模擬データの比較検証のやり直し（結果はアプリの「保存した結果を開く」で表示できます）：
 
 ```bash
-.venv/bin/python docs/validation/run_demo_comparison.py --shared 0.5 0 0.9 --scratch-at 0.5
+.venv/bin/python docs/validation/run_demo_comparison.py --shared 0.5 0 0.9 --scratch-at 0.5 --norms position_mean
 ```
 
 標準化の方法の検証：
@@ -115,8 +116,16 @@ Windows では `.venv\Scripts\python.exe` に読み替えます（準備のあ�
 学習データの量を変えた検証（最大 2000 枚）：
 
 ```bash
-.venv/bin/python docs/validation/run_demo_comparison.py --name demo_data_size --shared 0.5 --wafers 2120 --train-wafers 2000 --curve 60 125 250 500 1000 --pretrain-epochs 200 --epochs 150 --epoch-wafers 400 --batch-size 16
+.venv/bin/python docs/validation/run_demo_comparison.py --name demo_data_size --shared 0.5 --wafers 2120 --train-wafers 2000 --curve 60 125 250 500 1000 --pretrain-epochs 200 --epochs 150 --epoch-wafers 400 --batch-size 16 --norms position_mean
 ```
+
+学習の回数を 3 倍にした確認：
+
+```bash
+.venv/bin/python docs/validation/run_demo_comparison.py --name demo_data_size_long --shared 0.5 --wafers 2120 --train-wafers 2000 --curve 500 --pretrain-epochs 600 --epochs 450 --epoch-wafers 400 --batch-size 16 --norms position_mean
+```
+
+標準の設定の所要時間の目安（学習 105 枚、M1 の Mac で GPU 使用）は、3手法で約30〜40分です。GPU のない PC ではこれより長くかかります。
 
 ## Windows 版のビルド
 
