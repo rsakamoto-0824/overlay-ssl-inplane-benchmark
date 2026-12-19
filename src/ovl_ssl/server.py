@@ -25,7 +25,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import demo_data, experiment, io_loader
+from . import demo_data, experiment, io_loader, result_store
 from .config import (
     GPR_BENCHMARK, GPR_KERNELS, GPR_VARIANTS, MASK_MODES, MODELS, REGIMES, REPRESENTATIONS, RESULTS_DIR, SERVER_HOST,
     SERVER_PORT, WEB_DIR, ExperimentSettings, PreprocessSettings, SplitSettings,
@@ -48,6 +48,7 @@ class AppState:
         self.lock = threading.Lock()
         self.table: pd.DataFrame | None = None
         self.source = ""
+        self.result_source = ""
         self.dataset: WaferDataset | None = None
         self.preprocess_settings = PreprocessSettings()
         self.result: experiment.ExperimentResult | None = None
@@ -252,7 +253,7 @@ def start_training(body: dict):
     STATE.reset_progress("running")
     STATE.progress["started_at"] = time.time()
     STATE.result = None
-    STATE.thread = threading.Thread(target=_train_worker, args=(ds, settings), daemon=True)
+    STATE.thread = threading.Thread(target=_train_worker, args=(ds, settings, STATE.source), daemon=True)
     STATE.thread.start()
     return ok({"status": "running"})
 
@@ -281,11 +282,12 @@ def _on_progress(event: dict):
             condition.update(status="done", convergence=event["convergence"], seconds=event["seconds"])
 
 
-def _train_worker(ds: WaferDataset, settings: ExperimentSettings):
+def _train_worker(ds: WaferDataset, settings: ExperimentSettings, source: str):
     try:
         result = experiment.run_experiment(ds, settings, _on_progress, STATE.stop_event)
         with STATE.lock:
-            STATE.result, STATE.result_dataset = result, ds
+            STATE.result, STATE.result_dataset, STATE.result_source = result, ds, source
+            STATE.progress["finished_at"] = time.time()
         saved = save_results(result, ds)
         with STATE.lock:
             STATE.progress.update(status="done", saved_to=str(saved), message="完了しました。")
@@ -297,7 +299,7 @@ def _train_worker(ds: WaferDataset, settings: ExperimentSettings):
         with STATE.lock:
             STATE.progress.update(status="error", message=f"エラー: {exc}")
     finally:
-        STATE.progress["finished_at"] = time.time()
+        STATE.progress["finished_at"] = STATE.progress["finished_at"] or time.time()
 
 
 @app.get("/api/progress")
@@ -344,7 +346,7 @@ def results():
     runs = [{k: v for k, v in c.items() if k != "history"} for c in r.conditions]
     return ok({"summary": r.summary, "per_wafer": r.per_wafer, "by_radius": r.by_radius, "sweep": r.sweep,
                "gpr_summary": _gpr_summary(r), "runs": runs, "split": {k: len(v) for k, v in r.split.items()},
-               "test_wafers": r.split["test"], "settings": r.settings, "saved_to": STATE.progress.get("saved_to")})
+               "test_wafers": r.split["test"], "source": STATE.result_source, "settings": r.settings, "saved_to": STATE.progress.get("saved_to")})
 
 
 @app.get("/api/compare_maps")
@@ -393,6 +395,38 @@ def export():
     return ok({"saved_to": str(path)})
 
 
+@app.get("/api/saved")
+def saved_results():
+    """保存した結果の一覧（新しい順）。"""
+    rows = []
+    for path in sorted(RESULTS_DIR.glob(f"*/{result_store.FILE_NAME}"), reverse=True):
+        try:
+            info = result_store.read_info(path)
+        except Exception:       # 壊れたファイルが1つあっても、ほかの結果は開けるようにする
+            continue
+        rows.append({"name": path.parent.name, "source": info["source"], "best": info["best"]})
+    return ok({"results": rows})
+
+
+@app.post("/api/saved/open")
+def open_saved(body: dict):
+    if STATE.thread is not None and STATE.thread.is_alive():
+        fail("学習を実行中です。終わるか中止してから開いてください。")
+    name = str(body.get("name", ""))
+    # 一覧にある名前だけを受け付ける（保存先の外のファイルを開かせないため）
+    folder = next((p for p in RESULTS_DIR.iterdir() if p.name == name), None) if RESULTS_DIR.exists() else None
+    if folder is None or not (folder / result_store.FILE_NAME).exists():
+        fail(f"保存した結果が見つかりません: {name}")
+    try:
+        result, ds, info = result_store.load(folder / result_store.FILE_NAME)
+    except Exception as exc:
+        fail(f"結果を開けませんでした: {exc}")
+    with STATE.lock:
+        STATE.result, STATE.result_dataset, STATE.result_source = result, ds, info["source"]
+        STATE.progress = {**info["progress"], "status": "done", "message": "保存した結果を表示しています。", "saved_to": str(folder)}
+    return ok({"name": name, "source": info["source"]})
+
+
 @app.post("/api/open_folder")
 def open_folder():
     """結果を保存したフォルダを、エクスプローラー（Mac は Finder）で開く。"""
@@ -403,7 +437,7 @@ def open_folder():
 
 
 def save_results(result: experiment.ExperimentResult, ds: WaferDataset) -> Path:
-    """結果を results/<日時>/ に保存（Excel・JSON）。"""
+    """結果を results/<日時>/ に保存（Excel・JSON・画面に開き直すためのファイル）。"""
     folder = RESULTS_DIR / datetime.now().strftime("%Y%m%d_%H%M%S")
     folder.mkdir(parents=True, exist_ok=True)
     history_rows = [{"run": c["key"], "label": c["label"], **h} for c in result.conditions for h in c["history"]]
@@ -432,6 +466,9 @@ def save_results(result: experiment.ExperimentResult, ds: WaferDataset) -> Path:
     (folder / "conditions.json").write_text(
         json.dumps(jsonable({"settings": result.settings, "split": result.split, "normalizer": result.normalizer,
                              "conditions": result.conditions}), ensure_ascii=False, indent=1), encoding="utf-8")
+    best = result.summary.loc[result.summary["rmse_mean_nm"].idxmin()]
+    info = {"source": STATE.result_source, "best": f"{best['label']} {best['rmse_mean_nm']:.3f} nm", "progress": STATE.progress}
+    result_store.save(folder / result_store.FILE_NAME, result, ds, info, jsonable)
     return folder
 
 

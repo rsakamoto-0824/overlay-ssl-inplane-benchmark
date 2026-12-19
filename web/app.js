@@ -101,6 +101,19 @@ onClick("btn-load-excel", async () => {
 });
 onClick("btn-load-odbc", async () => showLoaded(await postJson("/api/load/odbc", { sql: $("sql").value, dsn: $("odbc-dsn").value })));
 
+async function refreshSaved() {
+  const { results } = await api("/api/saved");
+  $("saved-card").hidden = !results.length;
+  $("saved-list").innerHTML = results.map((r) => `<option value="${Charts.esc(r.name)}">${Charts.esc(`${r.name}｜${r.source}｜最良 ${r.best}`)}</option>`).join("");
+}
+onClick("btn-open-saved", async () => {
+  await postJson("/api/saved/open", { name: $("saved-list").value });
+  Object.assign(S, { selectedKey: null, userSelected: false, histories: {}, maps: null });
+  await fetchProgress();
+  await loadResults();
+  showTab("result");
+});
+
 function setupOdbc(odbc) {
   const env = `環境変数 OVL_ODBC_CONN の接続文字列${odbc.env_ready ? "" : "（未設定）"}`;
   $("odbc-dsn").innerHTML = `<option value="">${env}</option>` + odbc.sources.map((s) => `<option value="${Charts.esc(s)}">データソース（DSN）：${Charts.esc(s)}</option>`).join("");
@@ -227,7 +240,7 @@ async function poll() {
     const p = await fetchProgress();
     if (p.status === "running") return;
     clearInterval(S.pollTimer);
-    if (p.status === "done") { await loadResults(); toast("学習と比較が終わりました。「5. 結果の比較」で確認できます。"); }
+    if (p.status === "done") { await loadResults(); await refreshSaved(); toast("学習と比較が終わりました。「5. 結果の比較」で確認できます。"); }
     else if (p.message) toast(p.message, p.status === "error");
   } catch (e) {
     $("status-chip").textContent = "サーバーに接続できません";
@@ -320,6 +333,7 @@ async function loadResults() {
   const masks = [...new Set(r.summary.map((x) => x.mask_mode))];
   $("result-mask").innerHTML = masks.map((m) => `<option value="${m}">${Charts.esc(S.options.mask_modes[m])}</option>`).join("");
   $("map-wafer").innerHTML = r.test_wafers.map((w) => `<option>${Charts.esc(w)}</option>`).join("");
+  $("result-source").textContent = `データ：${r.source}`;
   $("saved-to").textContent = r.saved_to ? `自動保存先：${r.saved_to}` : "";
   $("result-empty").hidden = true;
   $("result-body").hidden = false;
@@ -459,6 +473,7 @@ document.querySelectorAll("#steps button").forEach((b) => (b.onclick = () => sho
     checkboxes("opt-rep", o.representations, d.representations, "rep");
     Params.render($("param-groups"), o);
     updateCondCount();
+    await refreshSaved();
     const p = await fetchProgress();
     if (p.status === "running") { showTab("train"); startPolling(); }
     else if (p.status === "done") await loadResults();

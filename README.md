@@ -1,130 +1,117 @@
-# overlay-ssl-inplane-benchmark
+# 重ね合わせ 面内推定の比較（OverlaySSLBenchmark）
 
-重ね合わせ（Overlay）計測値の**面内推定**を、自己教師あり学習の **Point Transformer** と **U-Net** で比べる評価アプリです。
-Wafer の一部（Shot または Mark）を隠し、残りの計測値から隠した点を推定して、実測との誤差（X・Y 別の RMSE）で比べます。
+バージョン 0.2.0
 
-- 入力：Excel（.xlsx）または ODBC（SQL Server）で取得した SQL の結果
-- 画面：Tauri のデスクトップアプリ（中身は HTML 画面）。ブラウザでも同じ画面を使えます
-- 計算：Python（PyTorch、CPU で動作）
-- 設計メモ：[design.md](design.md)、要件：[requirements.md](requirements.md)、課題：[issues.md](issues.md)
+重ね合わせ（Overlay）の面内推定について、**交互作用を考慮した加法モデルのガウス過程回帰を基準**に、
+自己教師あり学習を用いた **U-Net・Masked Autoencoder（MAE）・PointMAE** の回帰を比べるアプリです。
+Wafer の一部の Shot だけを計測したとして残りの点を推定し、実測との誤差で比べます。
 
-## できること
+要件：[requirements.md](requirements.md)、設計：[design.md](design.md)、課題：[issues.md](issues.md)、
+模擬データでの結果：[docs/validation/README.md](docs/validation/README.md)
 
-| 画面 | 内容 |
+## 画面
+
+| 画面 | できること |
 | --- | --- |
-| 1. データ読込 | Excel／ODBC（SQL）／模擬データ。必須項目の有無を確認 |
-| 2. 前処理・異常値 | 未計測（Sts≠0）、Wafer 外（r ≥ 150 mm）、重複の平均、異常値の除外。除外点を Wafer Map に × 印で表示 |
-| 3. 分割・学習条件 | Wafer／Lot／時系列で学習・検証・テストに分割。比べる条件（下表）を選ぶ |
-| 4. 学習状況 | 全体の進み具合、条件ごとの損失・検証 RMSE・学習率・勾配ノルムの推移をリアルタイム表示。中止できる |
-| 5. 結果 | テスト Wafer の隠した点での RMSE・MAE・R²、Wafer ごとのばらつき、実測／推定／誤差の Wafer Map、Excel 保存 |
+| 1. データ読込 | Excel・ODBC（SQL）・模擬データ。以前の比較の結果も開ける |
+| 2. 前処理・面内傾向 | 未計測・異常値の処理。Wafer ごと、全 Wafer の平均・標準偏差の面内傾向を表示 |
+| 3. 比較の条件 | 手法、計測しない点の決め方、データの分け方、ハイパーパラメータ |
+| 4. 学習の収束 | 損失・検証 RMSE・学習率・勾配の推移、収束と過学習の判定、中止 |
+| 5. 結果の比較 | 基準との差と検定、計測 Shot 数ごと・半径ごとの誤差、面内傾向の並べ比較、Excel 保存 |
 
-比べる条件（選んだものをすべて組み合わせて順に学習します）
+## Windows で使う（Python の導入は不要）
 
-| 項目 | 選択肢 |
+1. GitHub の Actions の「Windows 版のビルドと確認」を開き、Artifacts の `OverlaySSLBenchmark-Windows` をダウンロードして展開します（保存期間は14日。切れたときは「Run workflow」で作り直せます）。
+2. `OverlaySSLBenchmark_0.2.0_x64-setup.exe` を実行します。管理者の権限は不要です。
+   署名がないため「Windows によって PC が保護されました」と出ることがあります。会社の PC では、社内のルールで実行してよいかを先に確認してください。
+3. スタートメニューから起動します。初回は計算の準備に時間がかかります。
+
+結果とログは `ドキュメント\OverlaySSLBenchmark` に保存します。画面は PC の中だけで動き、データを外部へ送りません。
+
+### 実際のデータで検証する手順
+
+1. 「1. データ読込」で Excel か ODBC を選びます。**全 Shot 計測など、1 Wafer の計測点が多いデータ**が必要です（隠した点の実測と比べるため）。学習する手法には、できれば 100 枚以上の Wafer を用意します。
+2. 「2. 前処理・面内傾向」で、除外した点と面内傾向が妥当かを見ます。
+3. 「3. 比較の条件」で、データの分け方を「Lot ごと」か「日時の順」にします。**「Wafer ごとにランダム」は同じ Lot が学習とテストに分かれるため、実際より良い結果になりがちです。**
+4. まず「短時間の設定」で最後まで動くかを確かめ、次に「標準の設定」で実行します。
+5. 「4. 学習の収束」で「未収束」の手法があれば、最大エポックを増やしてやり直します。
+6. 「5. 結果の比較」で、基準との差と、誤差の大きい場所を見ます。
+
+## 入力データの項目
+
+`Wafer, DateTime, shotNo, Direction, Xmm, Ymm, markNo, markXmm, markYmm, measX, measY, StsX, StsY`（任意：`Radius`, `Lot`）
+
+- 大文字・小文字を区別します。座標は mm（Shot 中心は Wafer 中心基準、Mark は Shot 中心基準）、計測値は nm です。
+- `Lot` が無い場合は、Wafer ID の最後の「-」より前を Lot とみなします（例：`29N903A14-10` → `29N903A14`）。
+- 形を確かめたいときは、模擬データの「同じ内容を Excel に保存」を使ってください。
+
+## ODBC の接続
+
+どちらかを使います。接続文字列やパスワードは、画面・ソース・文書に書かないでください。
+
+- **データソース（DSN）**：Windows の「ODBC データ ソース（64 ビット）」で登録した名前を、画面で選びます。Windows 認証で接続します。
+- **環境変数 `OVL_ODBC_CONN`**：接続文字列を設定します（例：`DRIVER={ODBC Driver 18 for SQL Server};SERVER=…;DATABASE=…;Trusted_Connection=yes;`）。
+
+SQL は SELECT などの参照だけを使い、参照だけの権限のアカウントで接続してください。
+
+## ハイパーパラメータの目安
+
+| 困ったこと | 変える項目 |
 | --- | --- |
-| 入力パターン | ① Mark 座標＋計測値 ／ ② Shot 中心＋Shot ごとの線形補正6パラ（4点からアプリが計算）／ ③ Shot 中心＋計測値を Mark ごとのチャネルに割当 |
-| モデル | Point Transformer ／ U-Net |
-| 自己教師あり学習の課題 | Shot を隠す ／ Mark を隠す |
-| スキャン方向 | チャネルに入れない ／ 入れる（Direction 1 → +1、2 → −1） |
+| 「未収束」と出る | 事前学習のエポック、回帰の最大エポックを増やす |
+| 学習の損失だけが下がる（過学習） | 水増しの強さ・重み減衰を上げる、次元・チャネルを小さくする、Wafer を増やす |
+| 時間がかかりすぎる | 手法を減らす、エポック・テストの隠し方の数を減らす。PointMAE が最も重い |
+| 結果が偶然かどうか確かめたい | 「学習の繰り返し」を 3 以上にし、「種によるぶれ」と基準との差を比べる |
+| 計測点数を変えたときを見たい | 「比べる割合の一覧」に割合を並べる |
+| 実際の計測計画で比べたい | 「計測Shotを固定」を選び、「計測する shotNo」を入れる |
+| ガウス過程回帰の最適化が「一部未収束」 | 「最適化のやり直し」を増やす |
 
-参考として、学習しない従来法（LUCAS の加法カーネルによるガウス過程回帰。Mark 番号と Scan 方向を考慮し、見えている点に Wafer ごとに当てはめる）も同じ隠し方で評価します。
+## 環境変数（どれも任意）
 
-## 必要な環境
+| 名前 | 用途 |
+| --- | --- |
+| `OVL_ODBC_CONN` | ODBC の接続文字列 |
+| `OVL_RESULTS_DIR` | 結果の保存先を変える |
+| `OVL_APP_DIR`・`OVL_PYTHON` | 開発版の Tauri が使うフォルダ・Python を指定する |
 
-- Python 3.14.5 以上（開発は 3.14.8 で確認）
-- 依存ライブラリ（[requirements.txt](requirements.txt) と [pyproject.toml](pyproject.toml) で同じ版に固定）
-  numpy 2.5.5、pandas 3.1.2、openpyxl 3.1.5、pyodbc 5.5.0、torch 2.15.0、scipy 1.18.1、fastapi 0.168.0、uvicorn 0.57.0、python-multipart 0.0.34
-- ODBC を使う場合：Windows の「ODBC Driver 18 for SQL Server」など
-- Tauri 版を自分でビルドする場合だけ：Rust、Node.js、Microsoft C++ Build Tools、WebView2 Runtime（Windows 11 には通常入っています）
+## 開発用：Python で動かす
 
-## Windows での準備（会社の Windows 11 PC、GPU なし）
-
-PowerShell でこのフォルダに移動して実行します。
+- Python 3.14.5 以上（開発は 3.14.8）
+- numpy 2.5.5、pandas 3.1.2、openpyxl 3.1.5、pyodbc 5.5.0、torch 2.15.0、scipy 1.18.1、fastapi 0.168.0、uvicorn 0.57.0、python-multipart 0.0.34（[requirements.txt](requirements.txt) と [pyproject.toml](pyproject.toml) で同じ版に固定）
 
 ```bash
-py -3.14 -m venv .venv
+python3.14 -m venv .venv
 ```
 
 ```bash
-.venv\Scripts\python.exe -m pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+.venv/bin/python -m pip install -r requirements.txt -e .
 ```
-
-```bash
-.venv\Scripts\python.exe -m pip install -r requirements.txt -e .
-```
-
-CPU 版の PyTorch を先に入れると、ダウンロード量が小さくなります。
-
-## 起動
-
-- **ブラウザで使う**：`start_app.bat` をダブルクリック（画面が既定のブラウザで開きます）
-- **Mac・コマンドで起動**：
 
 ```bash
 .venv/bin/python -m ovl_ssl.server --open
 ```
 
-- **Tauri 版**：下の「Tauri 版のビルド」で作った exe をこのフォルダ（またはその下）に置いて起動します。
-  exe は自動で `.venv` の Python を探して計算サーバーを起動し、画面を表示します。閉じるとサーバーも止まります。
+Windows では `.venv\Scripts\python.exe` に読み替えます（準備のあとは `start_app.bat` でも起動できます）。画面は `http://127.0.0.1:8765/` で、PC の外からは接続できません。
 
-画面は `http://127.0.0.1:8765/` で、PC の外からは接続できません。
-
-## 環境変数
-
-| 名前 | 用途 | 必須 |
-| --- | --- | --- |
-| `OVL_ODBC_CONN` | ODBC 接続文字列（例：`DRIVER={ODBC Driver 18 for SQL Server};SERVER=…;DATABASE=…;Trusted_Connection=yes;`） | ODBC を使うとき |
-| `OVL_APP_DIR` | Tauri 版がプロジェクトフォルダを見つけられないときに指定 | 任意 |
-| `OVL_PYTHON` | Tauri 版が使う python.exe を明示するとき | 任意 |
-
-接続文字列やパスワードはソースや画面に書かず、環境変数に設定してください。Windows 認証（`Trusted_Connection=yes`）を推奨します。
-
-## 入力データの項目
-
-Overlay 計測ルールの標準項目です。項目名は大文字・小文字を区別します。
-
-`Wafer, DateTime, shotNo, Direction, Xmm, Ymm, markNo, markXmm, markYmm, measX, measY, StsX, StsY`（任意：`Radius`, `Lot`）
-
-- 座標は mm（Shot 中心は Wafer 中心基準、Mark は Shot 中心基準）、計測値は nm
-- `Lot` 列が無い場合は、Wafer ID の最後の「-」より前を Lot とみなします（例：`29N903A14-10` → `29N903A14`）
-
-## 出力
-
-学習が終わると `results/<日時>/` に自動保存します（「Excel に保存」でも保存できます）。
-
-- `results.xlsx`：評価サマリ、Wafer 別 RMSE、学習履歴、テスト点の予測（最初の隠し方）、データ分割、Wafer 集計、除外した異常値、前処理ログ、設定
-- `conditions.json`：条件ごとの学習履歴と指標
-
-`results/` は実データを含むため Git には登録しません（.gitignore 済み）。
-
-## Tauri 版のビルド（Windows）
-
-```bash
-npm install
-```
-
-```bash
-npx tauri icon src-tauri/app-icon.png
-```
-
-```bash
-npx tauri build
-```
-
-できた exe（`src-tauri/target/release/`）はプロジェクトフォルダの下にあるので、そのまま起動できます。
-配布する場合は、exe とこのフォルダ（`.venv` を作り直したもの）を一緒に置きます。
-**この Mac には Rust が無いため、Tauri 版のビルドと起動はまだ確認していません**（[issues.md](issues.md)）。
-
-## テスト
+テスト：
 
 ```bash
 .venv/bin/python -m pytest -q
 ```
 
-前処理（Sts・r ≥ 150 mm・重複の平均）、6パラの計算と戻し、異常値の位置の特定、隠し方、入力パターン①②③×モデル×スキャン方向の形と「隠した値が入力に漏れないこと」、分割の重なりなし、小さな実験の一連の流れを確認します（模擬データのみ）。
+模擬データの比較検証のやり直し（結果はアプリの「保存した結果を開く」で表示できます）：
 
-## 注意事項
+```bash
+.venv/bin/python docs/validation/run_demo_comparison.py
+```
 
-- 模擬データは乱数で作ったもので、実データではありません。
-- 学習は CPU で行います。① Mark 単位の Point Transformer が最も重く、模擬データ（83 Shot・332 Mark、学習 42 Wafer）で 1 エポック約2〜3秒（この Mac の CPU）でした。条件を増やすと時間は掛け算で増えます。
-- 実データ・社内データ・結果ファイルを Git や外部サービスへ送らないでください。
+## Windows 版のビルド
+
+PR を出すか、GitHub Actions の「Windows 版のビルドと確認」を手動で実行すると、自動でビルドと動作確認を行います。
+手元の Windows で作る場合は、Rust・Node.js・Microsoft C++ Build Tools を入れ、[.github/workflows/windows-app.yml](.github/workflows/windows-app.yml) と同じ順に実行します。
+
+## 注意
+
+- 模擬データは乱数で作ったもので、結果は「共通する傾向の割合」などの仮定で大きく変わります。実際のラインでの優劣は、実データで確かめてください。
+- 実データ・社内データ・結果ファイルを Git や外部サービスへ送らないでください（`results/`・`data/`・`*.xlsx` は Git の対象外）。
+- `docs/slides/` は 2026-12-15 時点の旧い比較（Point Transformer と U-Net、従来法は別の手法）の資料で、今の結果とは条件が違います。

@@ -69,6 +69,14 @@ FROM </textarea>
         <p>隠した点の実測と比べて評価するので、<strong>1 Wafer あたりの計測点が多いデータ</strong>（全 Shot 計測など）が必要です。</p>
       </details>
     </div>
+    <div class="card" id="saved-card" hidden>
+      <h2>保存した結果を開く</h2>
+      <p class="hint">以前の比較の結果を、計算し直さずに「4. 学習の収束」「5. 結果の比較」へ表示します。</p>
+      <div class="form-row">
+        <label>保存した結果（新しい順） <select id="saved-list"></select></label>
+      </div>
+      <button id="btn-open-saved">この結果を開く</button>
+    </div>
     <div class="card" id="load-result" hidden>
       <h2>読み込み結果</h2>
       <div id="load-summary" class="kpis"></div>
@@ -227,6 +235,7 @@ FROM </textarea>
           </div>
         </div>
         <div id="result-kpis" class="kpis"></div>
+        <p id="result-source"></p>
         <p id="saved-to" class="hint"></p>
         <h3>計測しなかった点の推定誤差 RMSE（X・Y の平均、nm。短いほど良い）</h3>
         <canvas id="chart-rmse" class="chart"></canvas>

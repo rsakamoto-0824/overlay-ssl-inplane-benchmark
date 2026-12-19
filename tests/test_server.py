@@ -43,6 +43,22 @@ def test_api_flow(tmp_path, monkeypatch):
     assert light["conditions"][cond]["history"] is None and progress["conditions"][cond]["history"]
     assert (tmp_path / progress["saved_to"].split("/")[-1].split("\\")[-1] / "results.xlsx").exists()
 
+    # 保存した結果を開き直すと、計算した直後と同じ内容が表示される
+    maps = client.get(f"/api/compare_maps?mask_mode=shot&wafer={res['test_wafers'][0]}").json()
+    server.STATE.result = None
+    server.STATE.reset_progress()
+    saved = client.get("/api/saved").json()["results"]
+    assert len(saved) == 1 and "模擬データ" in saved[0]["source"]
+    assert client.post("/api/saved/open", json={"name": "../" + saved[0]["name"]}).status_code == 400
+    assert client.post("/api/saved/open", json={"name": saved[0]["name"]}).status_code == 200
+    reopened = client.get("/api/results").json()
+    assert reopened == {**res, "saved_to": reopened["saved_to"]}
+    assert client.get(f"/api/compare_maps?mask_mode=shot&wafer={res['test_wafers'][0]}").json() == maps
+    assert client.get("/api/rms_maps?mask_mode=shot").json() == rms
+    again = client.get("/api/progress").json()
+    assert again["status"] == "done" and again["conditions"] == progress["conditions"]
+    assert client.post("/api/export", json={}).status_code == 200
+
 
 def test_bad_settings_are_rejected():
     client = TestClient(server.app)
