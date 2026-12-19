@@ -53,6 +53,14 @@ MASK_MODES = {
     "mark": "Markをランダムに隠す",
 }
 REGIMES = {"pretrain": "自己教師あり事前学習＋回帰", "scratch": "事前学習なし（回帰だけ、合計のエポックは同じ）"}
+NORMALIZATIONS = {
+    "global": "全体の平均・標準偏差（X・Y 別）",
+    "position_mean": "位置ごとの平均を引き、全体の標準偏差で割る",
+    "position": "位置ごとの平均・標準偏差",
+    "wafer": "Wafer ごとの平均・標準偏差（計測した点だけから計算）",
+}
+NORMALIZATION_SHORT_NAMES = {"global": "全体", "position_mean": "位置平均", "position": "位置平均・σ", "wafer": "Wafer別"}
+DEVICES = {"auto": "自動（GPU があれば使う）", "cpu": "CPU だけ"}
 MIN_CURVE_WAFERS = 4                # データ量の評価で試せる最少の学習Wafer数
 SHOT_PARAM_NAMES = ["Tx", "Ty", "Mx", "My", "Rx", "Ry"]
 
@@ -133,6 +141,8 @@ class TrainSettings:
     finetune_fraction: float = 1.0  # 回帰の学習に使う学習Waferの割合
     vary_ratio: bool = True         # 学習のたびに隠す割合を変え、1回の学習で複数の計測点数に対応させる
     # 共通
+    device: str = "auto"            # 学習に使う計算装置（DEVICES）
+    epoch_wafers: int = 200         # 1エポックで使うWaferの上限。Waferが多くても計算時間が延び続けないようにする
     batch_size: int = 8
     weight_decay: float = 1e-4
     warmup_epochs: int = 5
@@ -173,6 +183,7 @@ class ExperimentSettings:
     mask_modes: list[str] = field(default_factory=lambda: ["shot"])
     scan_options: list[bool] = field(default_factory=lambda: [True])
     regimes: list[str] = field(default_factory=lambda: ["pretrain"])
+    normalizations: list[str] = field(default_factory=lambda: ["global"])     # 学習手法の入力の標準化
     ensembles: list[str] = field(default_factory=lambda: list(ENSEMBLES))     # 空ならアンサンブルを計算しない
     preprocess: PreprocessSettings = field(default_factory=PreprocessSettings)
     split: SplitSettings = field(default_factory=SplitSettings)
@@ -192,6 +203,7 @@ class ExperimentSettings:
             mask_modes=list(raw.get("mask_modes", default.mask_modes)),
             scan_options=[bool(v) for v in raw.get("scan_options", default.scan_options)],
             regimes=list(raw.get("regimes", default.regimes)),
+            normalizations=list(raw.get("normalizations", default.normalizations)),
             ensembles=list(raw.get("ensembles", default.ensembles)),
             preprocess=PreprocessSettings(**raw.get("preprocess", {})),
             split=SplitSettings(**raw.get("split", {})),
@@ -209,6 +221,7 @@ class ExperimentSettings:
         _check_subset("隠し方", self.mask_modes, MASK_MODES)
         _check_subset("学習の進め方", self.regimes, REGIMES)
         _check_subset("ガウス過程回帰", self.gpr.variants, GPR_VARIANTS)
+        _check_subset("標準化の方法", self.normalizations, NORMALIZATIONS)
         if self.ensembles:
             _check_subset("アンサンブル", self.ensembles, ENSEMBLES)
         if GPR_BENCHMARK not in self.gpr.variants:
@@ -253,9 +266,11 @@ class ExperimentSettings:
             raise ValueError("学習率は正の値にしてください。")
         if t.weight_decay < 0 or t.mix_strength < 0:
             raise ValueError("重み減衰と水増しの強さは0以上にしてください。")
+        if t.device not in DEVICES:
+            raise ValueError(f"計算装置の指定が不正です: {t.device}")
         minimums = {
             "回帰の最大エポック": (t.epochs, 1), "事前学習のエポック": (t.pretrain_epochs, 0), "早期終了": (t.patience, 1),
-            "バッチサイズ": (t.batch_size, 1), "ウォームアップ": (t.warmup_epochs, 0),
+            "1エポックの Wafer の上限": (t.epoch_wafers, 1), "バッチサイズ": (t.batch_size, 1), "ウォームアップ": (t.warmup_epochs, 0),
             "テストの隠し方の数": (t.eval_repeats, 1), "学習の繰り返し": (t.n_seeds, 1),
             "U-Net の段数": (t.unet_depth, 1), "U-Net のチャネル": (t.unet_base_channels, 8),
             "MAE の次元": (t.mae_dim, 8), "MAE の層数": (t.mae_depth, 1), "MAE デコーダの次元": (t.mae_decoder_dim, 8),

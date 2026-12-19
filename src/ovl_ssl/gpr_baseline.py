@@ -207,7 +207,7 @@ def _record(wafer_index: int, axis: str, fit: FitResult, n_points: int) -> dict:
     return record
 
 
-def training_mean(values: np.ndarray, direction: np.ndarray) -> np.ndarray:
+def training_mean(values: np.ndarray) -> np.ndarray:
     """学習 Wafer の平均の面内傾向 [S,M,2]。一度も計測されていない位置は全体の平均で埋める。"""
     with np.errstate(invalid="ignore"):
         count = (~np.isnan(values)).sum(axis=0)

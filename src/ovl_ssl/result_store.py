@@ -17,7 +17,8 @@ from .preprocess import WaferDataset
 
 FILE_NAME = "app_result.npz"
 FORMAT_VERSION = 1
-RESULT_FRAMES = ("summary", "per_wafer", "by_radius", "sweep", "gpr_fits", "points", "ensemble_weights", "curve", "curve_trend")
+RESULT_FRAMES = ("summary", "per_wafer", "by_radius", "sweep", "gpr_fits", "points", "ensemble_weights", "curve", "curve_trend",
+                 "normalization_trend")
 DATASET_FRAMES = ("wafers", "outliers")
 DATASET_ARRAYS = ("shot_xy", "mark_uv", "shot_no", "direction", "values")
 

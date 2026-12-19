@@ -21,6 +21,8 @@ const PARAM_GROUPS = [
     { key: "finetune_fraction", label: "回帰に使う Wafer の割合", step: 0.1, min: 0.05, max: 1 },
     { key: "vary_ratio", label: "隠す割合を毎回変える", type: "check", note: "1回の学習で、いろいろな計測点数に対応させる" },
     { key: "batch_size", label: "バッチサイズ", step: 1, min: 1 },
+    { key: "epoch_wafers", label: "1エポックの Wafer の上限", step: 50, min: 1, note: "学習 Wafer がこれより多いときは、エポックごとに選び直して使う。計算時間が延び続けるのを防ぐ" },
+    { key: "device", label: "計算装置", type: "select", options: "devices" },
     { key: "weight_decay", label: "重み減衰", step: 0.0001, min: 0 },
     { key: "warmup_epochs", label: "ウォームアップ", step: 1, min: 0 },
     { key: "mix_strength", label: "水増しの強さ", step: 0.5, min: 0, note: "別の2枚の差を足して学習データを増やす。0 で使わない" },

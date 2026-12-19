@@ -30,6 +30,8 @@ FINAL_LR_RATIO = 0.05
 MIN_IMPROVEMENT_NM = 1e-6
 PRETRAIN_SEED_OFFSET = 1_000
 SUBSET_SEED_OFFSET = 2_000
+PREDICT_BATCH = 64          # 検証・テストで一度に計算する Wafer 数
+MIN_WAFER_SCALE = 0.1       # Wafer ごとの標準化で割る値の下限（全体の標準偏差に対する倍率）
 MIN_MIXED_VALID = 0.8       # 水増しで有効な点がこれより減る Wafer は、水増しせずに使う
 
 
@@ -44,9 +46,10 @@ class Part:
     values: torch.Tensor        # [W,S,M,2]
     valid: torch.Tensor         # [W,S,M,2] bool
     direction: torch.Tensor     # [W,S]
+    per_wafer: bool = False     # モデルに入れる直前に、Wafer ごとの標準化もする
 
     def take(self, index: torch.Tensor) -> "Part":
-        return Part(self.values[index], self.valid[index], self.direction[index])
+        return Part(self.values[index], self.valid[index], self.direction[index], self.per_wafer)
 
     def __len__(self) -> int:
         return len(self.values)
@@ -67,8 +70,39 @@ def masked_mse(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> 
     return ((pred - target) ** 2 * w).sum() / w.sum().clamp_min(1.0)
 
 
+def pick_device(name: str) -> torch.device:
+    """auto なら GPU（NVIDIA か Apple）を使い、なければ CPU。"""
+    if name == "auto" and torch.cuda.is_available():
+        return torch.device("cuda")
+    if name == "auto" and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def visible_statistics(values: torch.Tensor, visible: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Wafer ごと・X と Y 別の、見えている点だけの平均と標準偏差 [B,1,1,2]。隠した点は使わない。"""
+    w = visible.float()
+    count = w.sum(dim=(1, 2), keepdim=True).clamp_min(1.0)
+    mean = (values * w).sum(dim=(1, 2), keepdim=True) / count
+    variance = ((values - mean) ** 2 * w).sum(dim=(1, 2), keepdim=True) / count
+    return mean, variance.sqrt().clamp_min(MIN_WAFER_SCALE)
+
+
 def forward(model, rep: Representation, part: Part, hidden: torch.Tensor) -> torch.Tensor:
-    return rep.decode(model(rep.encode(part.values, part.valid & ~hidden, part.direction)))
+    """推定値 [B,S,M,2]。モデルだけを計算装置に置き、入力の準備と損失は CPU で計算する。"""
+    visible = part.valid & ~hidden
+    values, offset, scale = part.values, 0.0, 1.0
+    if part.per_wafer:
+        offset, scale = visible_statistics(values, visible)
+        values = (values - offset) / scale
+    tokens = rep.encode(values, visible, part.direction)
+    device = next(model.parameters()).device
+    return rep.decode(model(tokens.to(device)).to(tokens.device)) * scale + offset
+
+
+def forward_in_batches(model, rep: Representation, part: Part, hidden: torch.Tensor) -> torch.Tensor:
+    index = torch.arange(len(part)).split(PREDICT_BATCH)
+    return torch.cat([forward(model, rep, part.take(i), hidden[i]) for i in index])
 
 
 def mix_wafers(batch: Part, pool: Part, strength: float, generator: torch.Generator) -> Part:
@@ -84,7 +118,7 @@ def mix_wafers(batch: Part, pool: Part, strength: float, generator: torch.Genera
     valid = torch.where(usable[:, None, None, None], valid, batch.valid)
     mixed = batch.values + scale * (pool.values[first] - pool.values[second])
     values = torch.where(usable[:, None, None, None], mixed, batch.values)
-    return Part(torch.where(valid, values, torch.zeros_like(values)), valid, batch.direction)
+    return Part(torch.where(valid, values, torch.zeros_like(values)), valid, batch.direction, batch.per_wafer)
 
 
 def stages_for(regime: str, mask_mode: str, ratios: list[float], t: TrainSettings) -> list[Stage]:
@@ -202,7 +236,7 @@ def _validate(model, rep, val: Part, val_hidden, std_nm) -> tuple[float, np.ndar
     losses, squared, count = [], np.zeros(2), np.zeros(2)
     with torch.no_grad():
         for hidden in val_hidden:
-            pred = forward(model, rep, val, hidden)
+            pred = forward_in_batches(model, rep, val, hidden)
             losses.append(masked_mse(pred, val.values, hidden).item())
             squared += ((((pred - val.values) * std) ** 2) * hidden).sum(dim=(0, 1, 2)).numpy()
             count += hidden.sum(dim=(0, 1, 2)).numpy()
@@ -213,4 +247,4 @@ def predict(model, rep: Representation, part: Part, hidden: torch.Tensor) -> np.
     """全位置の予測値（正規化単位）[W,S,M,2]。"""
     model.eval()
     with torch.no_grad():
-        return forward(model, rep, part, hidden).numpy()
+        return forward_in_batches(model, rep, part, hidden).numpy()

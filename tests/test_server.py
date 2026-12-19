@@ -63,6 +63,10 @@ def test_api_flow(tmp_path, monkeypatch):
     assert client.post("/api/export", json={}).status_code == 200
 
 
+def test_screen_files_are_revalidated():
+    assert TestClient(server.app).get("/app.js").headers["cache-control"] == "no-cache"
+
+
 def test_bad_settings_are_rejected():
     client = TestClient(server.app)
     client.post("/api/load/demo", json={"wafers": 5})

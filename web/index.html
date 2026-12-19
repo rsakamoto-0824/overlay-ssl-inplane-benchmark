@@ -34,7 +34,7 @@
       <div id="source-demo" class="source-panel">
         <div class="form-row">
           <label>条件 <select id="demo-scenario"></select></label>
-          <label>Wafer 数 <input type="number" id="demo-wafers" value="150" min="3" max="500"></label>
+          <label>Wafer 数 <input type="number" id="demo-wafers" value="150" min="3" max="3000"></label>
           <label>Wafer 間で共通する傾向の割合 <input type="number" id="demo-shared" value="0.5" min="0" max="1" step="0.1"></label>
           <label>乱数の種 <input type="number" id="demo-seed" value="0"></label>
         </div>
@@ -136,6 +136,7 @@ FROM </textarea>
         <fieldset><legend>ガウス過程回帰（学習なし。Wafer ごとに当てはめ）</legend><div id="opt-gpr" class="checks"></div></fieldset>
         <fieldset><legend>自己教師あり学習のモデル</legend><div id="opt-model" class="checks"></div></fieldset>
         <fieldset><legend>学習の進め方</legend><div id="opt-regime" class="checks"></div></fieldset>
+        <fieldset><legend>学習するモデルの入力の標準化</legend><div id="opt-norm" class="checks"></div></fieldset>
         <fieldset><legend>アンサンブル（上で選んだ手法の組み合わせ。追加の学習は不要）</legend><div id="opt-ensemble" class="checks"></div></fieldset>
         <fieldset><legend>計測しない点の決め方</legend><div id="opt-mask" class="checks"></div></fieldset>
         <details>
@@ -231,6 +232,7 @@ FROM </textarea>
           <h2>比較のまとめ</h2>
           <div class="form-row tight">
             <label class="inline">計測しない点の決め方 <select id="result-mask"></select></label>
+            <label class="inline" id="result-norm-field">標準化 <select id="result-norm"></select></label>
             <button id="btn-export">Excel に保存</button>
             <button id="btn-open-folder">保存先を開く</button>
           </div>
@@ -254,6 +256,11 @@ FROM </textarea>
           <canvas id="chart-radius" class="chart tallchart"></canvas>
           <p class="hint">外周（125 mm 以上）は傾向が急に変わるため、誤差が大きくなりやすい場所です。</p>
         </div>
+      </div>
+      <div class="card" id="norm-card">
+        <h2>標準化の方法の比較</h2>
+        <div class="table-wrap"><table id="norm-table"></table></div>
+        <p class="hint">テスト Wafer の RMSE（nm）です。かっこ内は「<span id="norm-reference"></span>」との差で、判定は同じ手法どうしの Wafer ごとの差の Wilcoxon 検定（5%）です。ほかのグラフと表は、上の「標準化」で選んだ方法の結果を表示します。</p>
       </div>
       <div class="card" id="curve-card">
         <h2>学習データの量と誤差</h2>

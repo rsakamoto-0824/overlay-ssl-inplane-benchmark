@@ -50,7 +50,8 @@ def check(port: int) -> None:
     print("読込:", call(port, "/api/load/demo", {"wafers": 12})["rows"], "行")
     assert Path(call(port, "/api/demo_excel", {"wafers": 3})["saved_to"]).exists()
     call(port, "/api/preprocess", {})
-    call(port, "/api/train", {"models": list(options["models"]), "train": SMALL_TRAIN})
+    call(port, "/api/train", {"models": list(options["models"]), "normalizations": ["global", "wafer"],
+                             "train": {**SMALL_TRAIN, "curve_counts": [5]}})
     started = time.time()
     while (progress := call(port, "/api/progress"))["status"] == "running":
         if time.time() - started > TRAIN_LIMIT_SEC:

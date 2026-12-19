@@ -1,8 +1,8 @@
 """模擬データでの比較検証を、アプリと同じ手順（読込 → 前処理 → 学習 → 保存）でまとめて実行する。
 
     .venv/bin/python docs/validation/run_demo_comparison.py                 # 共通する傾向の割合を変えた比較
-    .venv/bin/python docs/validation/run_demo_comparison.py --name demo_data_size --shared 0.5 --wafers 400 \\
-        --curve 35 70 140 --pretrain-epochs 150 --epochs 110                 # 学習データの量と誤差
+    .venv/bin/python docs/validation/run_demo_comparison.py --name demo_data_size --shared 0.5 --wafers 2120 \\
+        --train-wafers 2000 --curve 60 125 250 500 1000 --pretrain-epochs 200 --epochs 150 --epoch-wafers 400 --batch-size 16
 
 結果はアプリの保存先（results/<日時>/）に入り、アプリの「保存した結果を開く」で表示できる。
 まとめの表は docs/validation/<name>.csv などに書き出す。
@@ -23,7 +23,7 @@ sys.path.insert(0, str(HERE.parents[1] / "src"))
 from ovl_ssl import server  # noqa: E402
 
 POLL_SEC = 5
-KEEP = ["shared_ratio", "label", "regime", "rmse_mean_nm", "rmse_x_nm", "rmse_y_nm", "improvement_pct", "verdict",
+KEEP = ["shared_ratio", "label", "regime", "normalization", "val_rmse_nm", "rmse_mean_nm", "rmse_x_nm", "rmse_y_nm", "improvement_pct", "verdict",
         "diff_low_nm", "diff_high_nm", "wafers_better", "wafers_total", "rmse_seed_sd_nm", "convergence", "train_seconds"]
 
 
@@ -42,7 +42,12 @@ def run(client: TestClient, args, shared: float) -> dict[str, pd.DataFrame]:
         train |= {"epochs": args.epochs, "patience": args.epochs}
     if args.pretrain_epochs:
         train["pretrain_epochs"] = args.pretrain_epochs
-    post(client, "/api/train", {"regimes": ["pretrain"] + (["scratch"] if shared in args.scratch_at else []), "train": train})
+    if args.epoch_wafers:
+        train["epoch_wafers"] = args.epoch_wafers
+    if args.batch_size:
+        train["batch_size"] = args.batch_size
+    split = {"train_ratio": args.train_wafers / args.wafers, "val_ratio": (args.wafers - args.train_wafers) / 2 / args.wafers} if args.train_wafers else {}
+    post(client, "/api/train", {"normalizations": args.norms, "split": split, "regimes": ["pretrain"] + (["scratch"] if shared in args.scratch_at else []), "train": train})
     printed: set[str] = set()
     while True:
         p = client.get("/api/progress").json()
@@ -59,7 +64,8 @@ def run(client: TestClient, args, shared: float) -> dict[str, pd.DataFrame]:
     r = client.get("/api/results").json()
     print(f"  保存先 {r['saved_to']}", flush=True)
     tables = {"": pd.DataFrame(r["summary"]), "_sweep": pd.DataFrame(r["sweep"]), "_weights": pd.DataFrame(r["ensemble_weights"]),
-              "_curve": pd.DataFrame(r["curve"]), "_trend": pd.DataFrame(r["curve_trend"])}
+              "_curve": pd.DataFrame(r["curve"]), "_trend": pd.DataFrame(r["curve_trend"]),
+              "_norm": pd.DataFrame(r["normalization_trend"])}
     for table in tables.values():
         table.insert(0, "shared_ratio", shared)
     tables[""] = tables[""][KEEP]
@@ -76,6 +82,10 @@ def main() -> None:
     parser.add_argument("--curve", type=int, nargs="*", default=[], help="データ量の評価で試す学習 Wafer 数")
     parser.add_argument("--pretrain-epochs", type=int, default=0, help="0 なら標準の設定")
     parser.add_argument("--epochs", type=int, default=0, help="0 なら標準の設定")
+    parser.add_argument("--train-wafers", type=int, default=0, help="学習 Wafer 数。残りを検証とテストに半分ずつ使う（0 なら 70%%）")
+    parser.add_argument("--epoch-wafers", type=int, default=0, help="0 なら標準の設定")
+    parser.add_argument("--batch-size", type=int, default=0, help="0 なら標準の設定")
+    parser.add_argument("--norms", nargs="+", default=["global"], help="標準化の方法")
     parser.add_argument("--name", default="demo_comparison", help="まとめの表のファイル名")
     args = parser.parse_args()
     client = TestClient(server.app)

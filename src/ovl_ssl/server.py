@@ -21,14 +21,14 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import demo_data, experiment, io_loader, result_store
 from .config import (
-    ENSEMBLES, GPR_BENCHMARK, GPR_KERNELS, GPR_VARIANTS, MASK_MODES, MODELS, REGIMES, REPRESENTATIONS, RESULTS_DIR, SERVER_HOST,
-    SERVER_PORT, WEB_DIR, ExperimentSettings, PreprocessSettings, SplitSettings,
+    DEVICES, ENSEMBLES, GPR_BENCHMARK, GPR_KERNELS, GPR_VARIANTS, MASK_MODES, MODELS, NORMALIZATION_SHORT_NAMES, NORMALIZATIONS,
+    REGIMES, REPRESENTATIONS, RESULTS_DIR, SERVER_HOST, SERVER_PORT, WEB_DIR, ExperimentSettings, PreprocessSettings, SplitSettings,
 )
 from .preprocess import WaferDataset, preprocess, summary_table
 from .shot_layout import mark_tiles
@@ -36,7 +36,7 @@ from .split import split_table, split_wafers
 
 MAX_OUTLIER_ROWS = 2000
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
-MIN_DEMO_WAFERS, MAX_DEMO_WAFERS = 3, 500
+MIN_DEMO_WAFERS, MAX_DEMO_WAFERS = 3, 3000
 MEAN_MAP, STD_MAP = "__mean__", "__std__"     # 前処理の Wafer Map で選べる、全 Wafer の平均・標準偏差
 EXCEL_POINT_REPEAT = 0          # Excel にはテスト点の最初の隠し方だけを書く（行数制限のため）
 
@@ -65,6 +65,14 @@ class AppState:
 
 STATE = AppState()
 app = FastAPI(title="重ね合わせ 面内推定の比較")
+
+
+@app.middleware("http")
+async def always_revalidate(request: Request, call_next):
+    """アプリを更新したあとに、前の版の画面（JavaScript など）が使われ続けないようにする。"""
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 # ---------- 共通 ----------
@@ -117,6 +125,7 @@ def _loaded(table: pd.DataFrame, source: str) -> JSONResponse:
 def options():
     return ok({"representations": REPRESENTATIONS, "models": MODELS, "mask_modes": MASK_MODES,
                "regimes": REGIMES, "gpr_variants": GPR_VARIANTS, "gpr_kernels": GPR_KERNELS, "ensembles": ENSEMBLES,
+               "normalizations": NORMALIZATIONS, "normalization_names": NORMALIZATION_SHORT_NAMES, "devices": DEVICES,
                "gpr_benchmark": GPR_BENCHMARK, "scenarios": demo_data.SCENARIOS,
                "defaults": ExperimentSettings().to_dict(), "odbc": io_loader.list_odbc_sources()})
 
@@ -344,7 +353,7 @@ def _ensemble_summary(r: experiment.ExperimentResult) -> pd.DataFrame:
     """アンサンブルの重み（乱数の種を変えて繰り返したときは平均）。"""
     if r.ensemble_weights.empty:
         return pd.DataFrame()
-    keys = ["condition", "label", "mask_mode", "hidden_ratio", "member"]
+    keys = [k for k in ("condition", "label", "mask_mode", "normalization", "hidden_ratio", "member") if k in r.ensemble_weights]
     return r.ensemble_weights.groupby(keys, sort=False)["weight"].mean().reset_index()
 
 
@@ -355,6 +364,7 @@ def results():
     return ok({"summary": r.summary, "per_wafer": r.per_wafer, "by_radius": r.by_radius, "sweep": r.sweep,
                "gpr_summary": _gpr_summary(r), "runs": runs, "split": {k: len(v) for k, v in r.split.items()},
                "ensemble_weights": _ensemble_summary(r), "curve": r.curve, "curve_trend": r.curve_trend,
+               "normalization_trend": r.normalization_trend,
                "test_wafers": r.split["test"], "source": STATE.result_source, "settings": r.settings,
                "saved_to": STATE.progress.get("saved_to")})
 
@@ -467,6 +477,7 @@ def save_results(result: experiment.ExperimentResult, ds: WaferDataset) -> Path:
         result.ensemble_weights.to_excel(writer, sheet_name="アンサンブルの重み", index=False)
         result.curve.to_excel(writer, sheet_name="データ量と誤差", index=False)
         result.curve_trend.to_excel(writer, sheet_name="データ量の効果", index=False)
+        result.normalization_trend.to_excel(writer, sheet_name="標準化の比較", index=False)
         result.gpr_fits.to_excel(writer, sheet_name="GPRの当てはめ", index=False)
         pd.DataFrame(run_rows).to_excel(writer, sheet_name="収束の判定", index=False)
         pd.DataFrame(history_rows).to_excel(writer, sheet_name="学習履歴", index=False)

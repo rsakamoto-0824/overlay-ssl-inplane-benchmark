@@ -190,7 +190,7 @@ function checkboxes(containerId, dict, checkedKeys, name, locked = []) {
 const checked = (name) => [...document.querySelectorAll(`input[name="${name}"]:checked`)].map((i) => i.value);
 const scanOptions = () => [["scan-on", true], ["scan-off", false]].filter(([id]) => $(id).checked).map(([, v]) => v);
 function updateCondCount() {
-  const n = checked("rep").length * checked("model").length * checked("mask").length * checked("regime").length * scanOptions().length;
+  const n = checked("rep").length * checked("model").length * checked("mask").length * checked("regime").length * checked("norm").length * scanOptions().length;
   $("cond-count").textContent = `学習する組み合わせ：${n} 通り。すべて順番に学習します（「学習の繰り返し」と「データ量の評価」で回数が増えます）。`;
   Params.showModels(checked("model"));
 }
@@ -202,7 +202,7 @@ onClick("preset-standard", async () => { Params.fill(S.options.defaults); toast(
 onClick("btn-train", async () => {
   const params = Params.read();
   await postJson("/api/train", {
-    representations: checked("rep"), models: checked("model"), mask_modes: checked("mask"), regimes: checked("regime"), ensembles: checked("ensemble"),
+    representations: checked("rep"), models: checked("model"), mask_modes: checked("mask"), regimes: checked("regime"), normalizations: checked("norm"), ensembles: checked("ensemble"),
     scan_options: scanOptions(), split: splitBody(), train: params.train, gpr: { ...params.gpr, variants: checked("gpr") },
   });
   Object.assign(S, { selectedKey: null, userSelected: false, histories: {}, results: null, maps: null });
@@ -319,8 +319,8 @@ function drawTrainCharts() {
     Charts.line($("chart-lr"), { ...common, series: [{ name: "学習率", color: blue, points: pts("lr") }] });
     Charts.line($("chart-grad"), { ...common, logY: true, series: [{ name: "勾配の大きさ", color: blue, points: pts("grad_norm") }] });
   }
-  // データ量の評価の学習（キーの6番目が枚数）は、線が増えすぎるので全体のグラフには描かない
-  const all = ((p && p.order) || []).filter((k) => p.conditions[k].history.length && k.split("#")[0].split("|").length <= 5);
+  // データ量の評価の学習（キーの終わりが |n枚数）は、線が増えすぎるので全体のグラフには描かない
+  const all = ((p && p.order) || []).filter((k) => p.conditions[k].history.length && !/\|n\d+(#|$)/.test(k));
   Charts.line($("chart-all"), { xLabel: "エポック（事前学習から通算）", yLabel: "nm", logY: true, endLabels: true, series: all.map((k) => {
     const [, model, , , regime] = k.split("#")[0].split("|");
     return { name: p.conditions[k].label, ...methodStyle({ kind: "nn", model, regime }), points: p.conditions[k].history.map((r) => [r.epoch, meanRmse(r)]) };
@@ -334,6 +334,9 @@ async function loadResults() {
   S.results = r;
   const masks = [...new Set(r.summary.map((x) => x.mask_mode))];
   $("result-mask").innerHTML = masks.map((m) => `<option value="${m}">${Charts.esc(S.options.mask_modes[m])}</option>`).join("");
+  const norms = [...new Set(r.summary.filter((x) => x.kind !== "gpr").map(normOf))];
+  $("result-norm").innerHTML = norms.map((n) => `<option value="${n}">${Charts.esc(S.options.normalization_names[n])}</option>`).join("");
+  $("result-norm-field").hidden = norms.length < 2;
   $("map-wafer").innerHTML = r.test_wafers.map((w) => `<option>${Charts.esc(w)}</option>`).join("");
   $("result-source").textContent = `データ：${r.source}`;
   $("saved-to").textContent = r.saved_to ? `自動保存先：${r.saved_to}` : "";
@@ -341,7 +344,10 @@ async function loadResults() {
   $("result-body").hidden = false;
   await changeMask();
 }
-const maskRows = () => S.results.summary.filter((x) => x.mask_mode === $("result-mask").value).sort((a, b) => a.rmse_mean_nm - b.rmse_mean_nm);
+// 選んだ隠し方・標準化の行。ガウス過程回帰は標準化によらないので常に含める（古い結果には標準化の列がない）
+const normOf = (x) => x.normalization ?? "global";
+const byMask = (list) => list.filter((x) => x.mask_mode === $("result-mask").value && (["-", $("result-norm").value].includes(normOf(x)) || x.kind === "gpr"));
+const maskRows = () => byMask(S.results.summary).sort((a, b) => a.rmse_mean_nm - b.rmse_mean_nm);
 async function changeMask() { renderSummary(); redrawResults(); await loadMaps(); }
 
 function renderSummary() {
@@ -367,6 +373,7 @@ function renderSummary() {
     { label: "収束", left: true, render: (x) => Charts.esc(x.convergence), cls: (x) => (convergenceClass(x.convergence)) },
     { label: "重みの数", render: (x) => num(x.parameters) }, { label: "時間（秒）", render: (x) => (x.train_seconds == null ? "—" : num(Math.round(x.train_seconds))) },
   ]);
+  renderNormTable();
   renderCurveTable();
   renderEnsembleTable();
   const gpr = S.results.gpr_summary.filter((g) => g.condition.endsWith(`|${$("result-mask").value}`));
@@ -381,7 +388,21 @@ function renderSummary() {
 }
 
 const VERDICT_CLASS = { "改善": "good", "悪化": "bad" };
-const byMask = (list) => list.filter((x) => x.mask_mode === $("result-mask").value);
+function renderNormTable() {
+  const rows = S.results.normalization_trend.filter((x) => x.mask_mode === $("result-mask").value);
+  $("norm-card").hidden = !rows.length;
+  if (!rows.length) return;
+  const names = S.options.normalization_names, reference = rows[0].reference;
+  const norms = Object.keys(names).filter((n) => rows.some((x) => x.normalization === n));
+  const bases = [...new Map(rows.map((x) => [x.base_key, x.base_label])).entries()];
+  const cell = (key, n) => rows.find((x) => x.base_key === key && x.normalization === n);
+  const text = (x) => num(x.rmse_mean_nm) + (x.normalization === reference ? "" : `（${percent(x.change_pct)} ${x.verdict}）`);
+  $("norm-reference").textContent = names[reference];
+  renderTable($("norm-table"), bases, [
+    { label: "手法", left: true, render: ([, label]) => Charts.esc(label) },
+    ...norms.map((n) => ({ label: names[n], render: ([key]) => Charts.esc(text(cell(key, n))), cls: ([key]) => VERDICT_CLASS[cell(key, n).verdict] || "" })),
+  ]);
+}
 function renderCurveTable() {
   const rows = byMask(S.results.curve_trend);
   $("curve-empty").hidden = rows.length > 0;
@@ -415,7 +436,8 @@ function drawCurve() {
   const points = byMask(S.results.curve);
   if (!points.length) return;
   const rows = maskRows().filter((x) => points.some((p) => p.condition === x.condition));
-  Charts.line($("chart-curve"), { markers: true, endLabels: true, xLabel: "学習に使った Wafer の数", yLabel: "RMSE (nm)",
+  const counts = [...new Set(points.map((p) => p.train_wafers))].sort((a, b) => a - b);
+  Charts.line($("chart-curve"), { markers: true, endLabels: true, xTicks: counts, xLabel: "学習に使った Wafer の数（対数）", yLabel: "RMSE (nm)",
     series: rows.map((x) => ({ name: x.label, ...methodStyle(x), points: points.filter((p) => p.condition === x.condition)
       .map((p) => [p.train_wafers, p.rmse_mean_nm]).sort((a, b) => a[0] - b[0]) })) });
 }
@@ -482,6 +504,7 @@ function paintMaps() {
 }
 const report = (fn) => () => Promise.resolve(fn()).catch((e) => toast(e.message, true));
 $("result-mask").onchange = report(changeMask);
+$("result-norm").onchange = report(changeMask);
 $("map-what").onchange = report(loadMaps);
 $("map-wafer").onchange = report(loadMaps);
 $("map-view").onchange = paintMaps;
@@ -513,6 +536,7 @@ document.querySelectorAll("#steps button").forEach((b) => (b.onclick = () => sho
     setupOdbc(o.odbc);
     checkboxes("opt-gpr", o.gpr_variants, d.gpr.variants, "gpr", [o.gpr_benchmark]);
     checkboxes("opt-model", o.models, d.models, "model");
+    checkboxes("opt-norm", o.normalizations, d.normalizations, "norm");
     checkboxes("opt-ensemble", o.ensembles, d.ensembles, "ensemble");
     checkboxes("opt-regime", o.regimes, d.regimes, "regime");
     checkboxes("opt-mask", o.mask_modes, d.mask_modes, "mask");

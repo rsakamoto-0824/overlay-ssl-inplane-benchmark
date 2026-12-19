@@ -15,9 +15,9 @@ Wafer の一部の Shot だけを計測したとして残りの点を推定し�
 | --- | --- |
 | 1. データ読込 | Excel・ODBC（SQL）・模擬データ。以前の比較の結果も開ける |
 | 2. 前処理・面内傾向 | 未計測・異常値の処理。Wafer ごと、全 Wafer の平均・標準偏差の面内傾向を表示 |
-| 3. 比較の条件 | 手法、アンサンブル、データ量の評価、計測しない点の決め方、データの分け方、ハイパーパラメータ |
+| 3. 比較の条件 | 手法、標準化の方法、アンサンブル、データ量の評価、計測しない点の決め方、データの分け方、ハイパーパラメータ |
 | 4. 学習の収束 | 損失・検証 RMSE・学習率・勾配の推移、収束と過学習の判定、中止 |
-| 5. 結果の比較 | 基準との差と検定、計測 Shot 数ごと・半径ごとの誤差、学習データの量と誤差、アンサンブルの重み、面内傾向の並べ比較、Excel 保存 |
+| 5. 結果の比較 | 基準との差と検定、計測 Shot 数ごと・半径ごとの誤差、標準化の方法の比較、学習データの量と誤差、アンサンブルの重み、面内傾向の並べ比較、Excel 保存 |
 
 ## Windows で使う（Python の導入は不要）
 
@@ -106,10 +106,16 @@ Windows では `.venv\Scripts\python.exe` に読み替えます（準備のあ�
 .venv/bin/python docs/validation/run_demo_comparison.py --shared 0.5 0 0.9 --scratch-at 0.5
 ```
 
-学習データの量を変えた検証：
+標準化の方法の検証：
 
 ```bash
-.venv/bin/python docs/validation/run_demo_comparison.py --name demo_data_size --shared 0.5 --wafers 400 --curve 35 70 140 --pretrain-epochs 150 --epochs 110
+.venv/bin/python docs/validation/run_demo_comparison.py --name demo_normalization --shared 0.5 --norms global position_mean position wafer
+```
+
+学習データの量を変えた検証（最大 2000 枚）：
+
+```bash
+.venv/bin/python docs/validation/run_demo_comparison.py --name demo_data_size --shared 0.5 --wafers 2120 --train-wafers 2000 --curve 60 125 250 500 1000 --pretrain-epochs 200 --epochs 150 --epoch-wafers 400 --batch-size 16
 ```
 
 ## Windows 版のビルド

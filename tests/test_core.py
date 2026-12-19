@@ -6,19 +6,19 @@ import pytest
 import torch
 
 from ovl_ssl import demo_data, ensemble, evaluation, io_loader, learning_curve
-from ovl_ssl.config import ExperimentSettings, GprSettings, PreprocessSettings, SplitSettings, TrainSettings
-from ovl_ssl.experiment import run_experiment
+from ovl_ssl.config import NORMALIZATIONS, ExperimentSettings, GprSettings, PreprocessSettings, SplitSettings, TrainSettings
+from ovl_ssl.experiment import Normalizer, run_experiment
 from ovl_ssl.models import build_model
 from ovl_ssl.preprocess import neighbor_median_residual, preprocess
 from ovl_ssl.representation import Representation, make_hidden, make_sampling_plan
 from ovl_ssl.shot_layout import mark_tiles
 from ovl_ssl.shot_linear import fit_shot_params, params_to_marks
 from ovl_ssl.split import split_wafers
-from ovl_ssl.training import Part, _epoch_order, mix_wafers
+from ovl_ssl.training import Part, _epoch_order, forward, mix_wafers, predict
 
 SMALL_MODELS = TrainSettings(hidden_dim=16, pt_blocks=1, unet_base_channels=8, mae_dim=24, mae_depth=1, mae_decoder_dim=24,
                              mae_decoder_depth=1, pmae_dim=24, pmae_depth=1, pmae_decoder_depth=1, pmae_groups=24)
-SMALL_TRAIN = {"epochs": 2, "pretrain_epochs": 2, "hidden_dim": 16, "pt_blocks": 1, "unet_base_channels": 8, "mae_dim": 24,
+SMALL_TRAIN = {"device": "cpu", "epochs": 2, "pretrain_epochs": 2, "hidden_dim": 16, "pt_blocks": 1, "unet_base_channels": 8, "mae_dim": 24,
                "mae_depth": 1, "mae_decoder_dim": 24, "mae_decoder_depth": 1, "pmae_dim": 24, "pmae_depth": 1,
                "pmae_decoder_depth": 1, "pmae_groups": 24, "eval_repeats": 2, "sweep_ratios": [0.5]}
 MARK_UV = torch.tensor([[-12.0, 15.0], [12.0, 15.0], [-12.0, -15.0], [12.0, -15.0]])
@@ -170,6 +170,54 @@ def test_ensemble_weights_are_fitted_on_masked_points():
     combined = ensemble.combine([good, noisy, wrong], weights)
     assert evaluation.rmse(combined[mask] - truth[mask]) < evaluation.rmse(good[mask] - truth[mask])
     assert np.allclose(ensemble.fit_weights([good, noisy], truth, np.zeros_like(mask)), 0.5)
+
+
+@pytest.mark.parametrize("kind", list(NORMALIZATIONS))
+def test_normalization_never_uses_hidden_values(dataset, kind):
+    """隠した点の値を変えても推定値は変わらない。元の単位へ正しく戻る。"""
+    normalizer = Normalizer.fit(dataset.values, kind)
+    part = normalizer.to_part(dataset)
+    restored = normalizer.denorm(part.values.numpy())
+    assert np.allclose(restored[dataset.valid], dataset.values[dataset.valid], atol=1e-4)
+    rep = Representation("shotch", dataset.shot_xy, dataset.mark_uv, True)
+    model = build_model("mae", rep.in_features, rep.out_features, rep.geometry, SMALL_MODELS).eval()
+    hidden = make_hidden(part.valid, "shot", 0.6, torch.Generator().manual_seed(0))
+    changed = Part(torch.where(hidden, part.values + 50.0, part.values), part.valid, part.direction, part.per_wafer)
+    assert np.allclose(predict(model, rep, part, hidden), predict(model, rep, changed, hidden))
+
+
+def test_per_wafer_normalization_follows_shift_and_scale(dataset):
+    """Wafer ごとの標準化では、Wafer 全体のずれと大きさが変わると、推定値も同じだけ変わる。"""
+    part = Normalizer.fit(dataset.values, "wafer").to_part(dataset)
+    moved = Part(torch.where(part.valid, part.values * 2.0 + 3.0, part.values), part.valid, part.direction, True)
+    rep = Representation("shotch", dataset.shot_xy, dataset.mark_uv, True)
+    model = build_model("mae", rep.in_features, rep.out_features, rep.geometry, SMALL_MODELS).eval()
+    hidden = make_hidden(part.valid, "shot", 0.6, torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        assert torch.allclose(forward(model, rep, moved, hidden), forward(model, rep, part, hidden) * 2.0 + 3.0, atol=1e-3)
+
+
+def test_position_normalization_removes_the_common_map():
+    common = np.random.default_rng(0).normal(0, 3, (30, 4, 2))
+    noise = np.random.default_rng(1).normal(0, 1, (200, 30, 4, 2)) * np.linspace(0.5, 2, 30)[:, None, None]
+    values = common + noise
+    values[:195, 0, 0] = np.nan                                       # 計測が少ない位置は全体の標準偏差を使う
+    by_mean, by_both = Normalizer.fit(values, "position_mean"), Normalizer.fit(values, "position")
+    assert np.allclose(by_mean.mean[1:], common[1:], atol=0.5) and by_mean.std.shape == (2,)
+    assert np.allclose(by_both.std[1:], np.linspace(0.5, 2, 30)[1:, None, None], rtol=0.25)
+    assert np.allclose(by_both.std[0, 0], by_mean.std)
+
+
+def test_normalizations_are_compared(dataset):
+    settings = ExperimentSettings.from_dict({
+        "models": ["unet", "mae"], "normalizations": ["global", "position_mean", "wafer"],
+        "gpr": {"variants": ["gpr_interaction"]}, "split": {"train_ratio": 0.6, "val_ratio": 0.2}, "train": SMALL_TRAIN})
+    result = run_experiment(dataset, settings, lambda e: None)
+    table = result.normalization_trend
+    assert len(table) == 3 * (2 + 2)                                  # 標準化3 ×（モデル2 ＋ アンサンブル2）
+    assert (table.groupby("base_key")["normalization"].nunique() == 3).all()
+    assert (table.loc[table["normalization"] == "global", "change_pct"] == 0).all()
+    assert table.loc[table["kind"] == "nn", "val_rmse_nm"].notna().all()
 
 
 def test_learning_curve_subsets_are_nested_and_steps_are_equal():

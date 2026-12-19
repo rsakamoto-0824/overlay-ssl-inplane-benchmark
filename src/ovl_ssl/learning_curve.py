@@ -34,6 +34,7 @@ def trends(curve: pd.DataFrame, per_wafer: pd.DataFrame) -> pd.DataFrame:
         slope = np.polyfit(np.log2(counts), np.log(part["rmse_mean_nm"]), 1)[0]
         steps = {name: _change(per_wafer, key, start, counts[-1]) for name, start in (("total", counts[0]), ("last", counts[-2]))}
         rows.append({"condition": key, "label": part["label"].iat[0], "mask_mode": part["mask_mode"].iat[0],
+                     "normalization": part["normalization"].iat[0],
                      "min_wafers": counts[0], "previous_wafers": counts[-2], "max_wafers": counts[-1],
                      "rmse_min_wafers_nm": part["rmse_mean_nm"].iat[0], "rmse_max_wafers_nm": part["rmse_mean_nm"].iat[-1],
                      "per_doubling_pct": float(100 * (np.exp(slope) - 1)),

@@ -80,7 +80,7 @@ const Charts = (() => {
 
   // ---- 折れ線 ----
   // opts: {series: [{name, color, points: [[x, y]], dash, width}], xLabel, yLabel, logY, zeroBase, markers,
-  //        categories: 横軸が区分のときの名前, vline: 点線の位置, divider: 実線の位置, endLabels: 右端に名前を書く}
+  //        xTicks: 対数の横軸にして、この値だけに目盛りを書く, categories: 横軸が区分のときの名前, vline: 点線の位置, divider: 実線の位置, endLabels: 右端に名前を書く}
   function line(canvas, opts) {
     const list = (opts.series || []).filter((s) => s.points.length);
     if (!list.length) return drawEmpty(canvas, "データがありません");
@@ -89,7 +89,8 @@ const Charts = (() => {
     const pad = { ...PAD, right: PAD.right + labelW };
     const logY = !!opts.logY;
     const ty = (v) => (logY ? Math.log10(Math.max(v, 1e-12)) : v);
-    const xs = list.flatMap((s) => s.points.map((p) => p[0]));
+    const tx = (v) => (opts.xTicks ? Math.log2(v) : v);
+    const xs = list.flatMap((s) => s.points.map((p) => tx(p[0])));
     const ys = list.flatMap((s) => s.points.map((p) => ty(p[1]))).filter(Number.isFinite);
     let x0 = Math.min(...xs), x1 = Math.max(...xs);
     if (x0 === x1) x1 = x0 + 1;
@@ -100,7 +101,7 @@ const Charts = (() => {
     if (!opts.zeroBase || logY) y0 -= span * 0.05;
     y1 += span * 0.05;
     const pw = w - pad.left - pad.right, ph = h - pad.top - pad.bottom;
-    const sx = (v) => pad.left + ((v - x0) / (x1 - x0)) * pw;
+    const sx = (v) => pad.left + ((tx(v) - x0) / (x1 - x0)) * pw;
     const sy = (v) => pad.top + (1 - (ty(v) - y0) / (y1 - y0)) * ph;
 
     // 目盛りと格子（控えめに）
@@ -114,7 +115,8 @@ const Charts = (() => {
       ctx.fillText(logY ? fmt(Math.pow(10, t)) : fmt(t), pad.left - 6, yy);
     });
     ctx.textAlign = "center"; ctx.textBaseline = "top";
-    if (opts.categories) opts.categories.forEach((c, i) => ctx.fillText(c, sx(i), h - pad.bottom + 6));
+    if (opts.xTicks) opts.xTicks.forEach((t) => ctx.fillText(t.toLocaleString(), sx(t), h - pad.bottom + 6));
+    else if (opts.categories) opts.categories.forEach((c, i) => ctx.fillText(c, sx(i), h - pad.bottom + 6));
     else niceTicks(x0, x1, 6).forEach((t) => { if (t >= x0 && t <= x1) ctx.fillText(fmt(t), sx(t), h - pad.bottom + 6); });
     if (opts.xLabel) ctx.fillText(opts.xLabel, pad.left + pw / 2, h - 15);
     if (opts.yLabel) { ctx.textAlign = "left"; ctx.fillText(opts.yLabel, 4, 6); }
@@ -149,7 +151,7 @@ const Charts = (() => {
     attachHover(canvas, (mx) => {
       if (mx < pad.left - 6 || mx > pad.left + pw + 6) return null;
       const xv = x0 + ((mx - pad.left) / pw) * (x1 - x0);
-      const rows = list.map((s) => ({ s, p: s.points.reduce((a, b) => (Math.abs(b[0] - xv) < Math.abs(a[0] - xv) ? b : a)) }));
+      const rows = list.map((s) => ({ s, p: s.points.reduce((a, b) => (Math.abs(tx(b[0]) - xv) < Math.abs(tx(a[0]) - xv) ? b : a)) }));
       const title = opts.categories ? opts.categories[rows[0].p[0]] : `${opts.xLabel || "x"} ${fmt(rows[0].p[0])}`;
       return `<b>${esc(title)}</b><br>` + rows.sort((a, b) => b.p[1] - a.p[1]).map((r) =>
         `<span class="sw" style="background:${r.s.color}"></span>${esc(r.s.name)}: ${fmt(r.p[1])}`).join("<br>");
